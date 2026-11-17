@@ -13,6 +13,7 @@ const cors    = require('cors');
 const path    = require('path');
 
 const { embedHandler } = require('./controllers/embedController');
+const { proxyMetricsMiddleware, metricsRouter } = require('./utils/metrics');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -25,12 +26,17 @@ app.use(cors({ origin: '*', methods: ['GET', 'HEAD', 'OPTIONS'] }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// Medición pasiva: bytes/tiempo reales de cada respuesta de /proxy.
+// No altera cuerpos ni cabeceras; solo observa.
+app.use(proxyMetricsMiddleware);
+
 // Sirve el frontend estático desde /public
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ── Rutas de la API ───────────────────────────────────────────
 app.use('/play',  require('./routes/play'));
 app.use('/proxy', require('./routes/proxy'));
+app.use('/metrics', metricsRouter());
 app.use('/extract', require('./routes/extract'));
 app.use('/fetch', require('./routes/fetch'));   // Proxy HTML ligero para PelisJuanita
 app.use('/api/tv', require('./routes/tv')); // Nueva ruta para TV

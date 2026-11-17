@@ -1082,6 +1082,35 @@ async function embedHandler(req, res, next) {
         item.classList.add('active');
     }
 
+    // ── Métrica pasiva de TTFF (no altera la reproducción) ─────
+    // Mide desde que arranca el script hasta el primer frame real y suma los
+    // bytes que el navegador descargó por /proxy en ese intervalo.
+    var __ttffT0 = performance.now();
+    var __ttffDone = false;
+    var __playbackMode = 'proxy';
+    var __provider = '?';
+
+    function reportTtff() {
+        if (__ttffDone) return;
+        __ttffDone = true;
+        try {
+            var bytes = 0;
+            if (performance.getEntriesByType) {
+                var entries = performance.getEntriesByType('resource');
+                for (var i = 0; i < entries.length; i++) {
+                    if (entries[i].name && entries[i].name.indexOf('/proxy') !== -1) {
+                        bytes += entries[i].transferSize || entries[i].encodedBodySize || 0;
+                    }
+                }
+            }
+            var ms = Math.round(performance.now() - __ttffT0);
+            console.log('[ttff] mode=' + __playbackMode + ' ms=' + ms + ' proxyBytes=' + bytes);
+            fetch('/metrics/ttff?ms=' + ms + '&mode=' + encodeURIComponent(__playbackMode) +
+                  '&provider=' + encodeURIComponent(__provider) + '&bytes=' + bytes,
+                  { keepalive: true }).catch(function () {});
+        } catch (e) { /* una métrica nunca debe romper el reproductor */ }
+    }
+
     // ── Inicialización del reproductor ─────────────────────────
     // Si fallbackUrl viene definido, primero se prueba streamUrl (HLS directo
     // del proveedor, sin pasar por Vercel). Para no congelar el reproductor,
@@ -1090,6 +1119,7 @@ async function embedHandler(req, res, next) {
     function startStreaming(streamUrl, type, fallbackUrl) {
         if (type === 'm3u8' && Hls.isSupported()) {
             const tryingDirect = !!fallbackUrl;
+            __playbackMode = tryingDirect ? 'direct' : 'proxy';
 
             hls = new Hls({
                 enableWorker:            true,
@@ -1222,6 +1252,11 @@ async function embedHandler(req, res, next) {
             // reproducimos su HLS directo (los segmentos NO pasan por Vercel).
             // El proxy queda como respaldo automático si el directo bloquea por CORS.
             const useDirect = data.directPlay && data.videoUrl;
+            __provider = data.provider || '?';
+            if (video.requestVideoFrameCallback) {
+                video.requestVideoFrameCallback(function () { reportTtff(); });
+            }
+            video.addEventListener('playing', function () { reportTtff(); }, { once: true });
             startStreaming(useDirect ? data.videoUrl : finalUrl, data.type, useDirect ? finalUrl : null);
 
             // Guardar URL pública para Chromecast (siempre el proxy: relativo → absoluto)
