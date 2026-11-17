@@ -1127,9 +1127,13 @@ async function embedHandler(req, res, next) {
                 lowLatencyMode:          false,
                 startLevel:              -1,
                 abrEwmaDefaultEstimate:  300000,
-                maxBufferLength:         20,
-                maxMaxBufferLength:      60,
-                maxBufferSize:           20 * 1024 * 1024,
+                // Prefetch acotado: 15s por delante (antes 20s) y techo de 30s
+                // (antes 60s). Reduce los segmentos que se descargan "de más"
+                // cuando el usuario pausa o cierra, sin tocar el colchón de
+                // arranque. En fuentes proxeadas eso es Data Transfer de Vercel.
+                maxBufferLength:         15,
+                maxMaxBufferLength:      30,
+                maxBufferSize:           14 * 1024 * 1024,
                 nudgeOffset:             0.1,
                 nudgeMaxRetries:         10,
                 fragLoadingMaxRetry:     tryingDirect ? 2 : 6,
