@@ -1089,6 +1089,8 @@ async function embedHandler(req, res, next) {
     var __ttffDone = false;
     var __playbackMode = 'proxy';
     var __provider = '?';
+    var __tPlay = -1;
+    var __tManifest = -1;
 
     function reportTtff() {
         if (__ttffDone) return;
@@ -1104,9 +1106,11 @@ async function embedHandler(req, res, next) {
                 }
             }
             var ms = Math.round(performance.now() - __ttffT0);
-            console.log('[ttff] mode=' + __playbackMode + ' ms=' + ms + ' proxyBytes=' + bytes);
+            console.log('[ttff] mode=' + __playbackMode + ' ms=' + ms + ' proxyBytes=' + bytes +
+                        ' play=' + __tPlay + 'ms manifest=' + __tManifest + 'ms');
             fetch('/metrics/ttff?ms=' + ms + '&mode=' + encodeURIComponent(__playbackMode) +
-                  '&provider=' + encodeURIComponent(__provider) + '&bytes=' + bytes,
+                  '&provider=' + encodeURIComponent(__provider) + '&bytes=' + bytes +
+                  '&play=' + __tPlay + '&manifest=' + __tManifest,
                   { keepalive: true }).catch(function () {});
         } catch (e) { /* una métrica nunca debe romper el reproductor */ }
     }
@@ -1172,6 +1176,7 @@ async function embedHandler(req, res, next) {
 
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
                 if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+                if (__tManifest < 0) __tManifest = Math.round(performance.now() - __ttffT0);
                 buildQualityUI();
             });
 
@@ -1211,6 +1216,7 @@ async function embedHandler(req, res, next) {
 
         try {
             const data = await fetch('/play?url=' + originalUrl).then(r => r.json());
+            __tPlay = Math.round(performance.now() - __ttffT0);
             if (data.error) throw new Error(data.error);
 
             let finalUrl = data.proxyUrl;

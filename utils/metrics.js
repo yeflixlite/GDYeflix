@@ -91,7 +91,7 @@ function recordProxy(entry) {
 }
 
 function recordTtff(entry) {
-  const { ms = 0, mode = 'unknown', provider = '?', bytes = 0 } = entry;
+  const { ms = 0, mode = 'unknown', provider = '?', bytes = 0, play = -1, manifest = -1 } = entry;
   const t = state.ttff;
 
   t.samples += 1;
@@ -108,11 +108,11 @@ function recordTtff(entry) {
   t.byProvider[provider].msSum += ms;
   t.byProvider[provider].bytesSum += bytes;
 
-  t.recent.push({ ms, mode, provider, bytes });
+  t.recent.push({ ms, mode, provider, bytes, play, manifest });
   if (t.recent.length > MAX_RECENT) t.recent.shift();
 
   console.log(
-    `[meter] ttff mode=${mode} provider=${provider} ms=${ms} proxyBytes=${bytes}`
+    `[meter] ttff mode=${mode} provider=${provider} ms=${ms} proxyBytes=${bytes} play=${play}ms manifest=${manifest}ms`
   );
 }
 
@@ -215,11 +215,14 @@ function metricsRouter() {
 
   router.get('/ttff', (req, res) => {
     const ms = Number(req.query.ms);
+    const toMs = v => (v === undefined || v === '' || Number.isNaN(Number(v)) ? -1 : Math.round(Number(v)));
     recordTtff({
       ms: Number.isFinite(ms) && ms >= 0 ? Math.round(ms) : 0,
       mode: String(req.query.mode || 'unknown').slice(0, 16),
       provider: String(req.query.provider || '?').slice(0, 32),
       bytes: Number(req.query.bytes) || 0,
+      play: toMs(req.query.play),
+      manifest: toMs(req.query.manifest),
     });
     res.status(204).end();
   });
