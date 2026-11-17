@@ -39,9 +39,23 @@ router.get('/extract', async (req, res) => {
         const encodedReferer = encodeURIComponent(result.referer || '');
         const proxyUrl = `/proxy?url=${encodedUrl}&referer=${encodedReferer}`;
 
+        // ── Modo directo con fallback ─────────────────────────────
+        // El CDN de TV (ftlly) responde Access-Control-Allow-Origin: * → el
+        // navegador puede pedir master y segmentos al origen y Vercel deja de
+        // facturar el vídeo. Algunos tokens están atados a la IP que los pidió,
+        // así que el reproductor intenta el directo y cae a /proxy en ~4s si el
+        // manifest no carga. DASH/DRM e iframes quedan intactos.
+        const isHls = (result.type || 'm3u8') === 'm3u8';
+        const tryDirect =
+            isHls &&
+            !result.drm &&
+            /^https?:\/\//i.test(result.videoUrl || '');
+
         res.json({
             videoUrl: result.videoUrl,
             proxyUrl: proxyUrl,
+            directUrl: tryDirect ? result.videoUrl : null,
+            tryDirect: tryDirect,
             type: result.type,
             provider: id,
             drm: result.drm || null

@@ -215,6 +215,37 @@
         const params = new URLSearchParams(window.location.search);
         const channelId = params.get('id');
 
+        // ── Métrica pasiva de TTFF (no altera la reproducción) ──
+        const ttffT0 = performance.now();
+        let ttffDone = false;
+        let playbackMode = 'proxy';
+
+        function reportTtff() {
+            if (ttffDone) return;
+            ttffDone = true;
+            try {
+                let bytes = 0;
+                if (performance.getEntriesByType) {
+                    const entries = performance.getEntriesByType('resource');
+                    for (let i = 0; i < entries.length; i++) {
+                        if (entries[i].name && entries[i].name.indexOf('/proxy') !== -1) {
+                            bytes += entries[i].transferSize || entries[i].encodedBodySize || 0;
+                        }
+                    }
+                }
+                const ms = Math.round(performance.now() - ttffT0);
+                console.log('[ttff] mode=' + playbackMode + ' ms=' + ms + ' proxyBytes=' + bytes);
+                fetch('/metrics/ttff?ms=' + ms + '&mode=' + encodeURIComponent(playbackMode) +
+                      '&provider=' + encodeURIComponent(channelId || '?') + '&bytes=' + bytes,
+                      { keepalive: true }).catch(function () {});
+            } catch (e) { /* una métrica nunca debe romper el reproductor */ }
+        }
+
+        video.addEventListener('playing', function () { reportTtff(); }, { once: true });
+        if (video.requestVideoFrameCallback) {
+            video.requestVideoFrameCallback(function () { reportTtff(); });
+        }
+
         async function startPlayback() {
             if (!channelId) {
                 showError("No se especificó un canal válido.");
@@ -222,29 +253,21 @@
             }
 
             try {
-                // Simular el loader de 2 segundos pedido o esperar a la extracción real
-                const startTime = Date.now();
-                
                 // Petición a nuestro backend para extraer el source
-                // Usamos el nuevo endpoint que crearé para TV
                 const response = await fetch(`/api/tv/extract?id=${channelId}`);
                 const data = await response.json();
 
                 if (data.error) throw new Error(data.error);
 
-                // Asegurar que el loader dure al menos 2 segundos para estética
-                const elapsed = Date.now() - startTime;
-                const remaining = Math.max(0, 2000 - elapsed);
-                
-                setTimeout(() => {
-                    if (data.type === 'iframe') {
-                        setupIframe(data.videoUrl);
-                    } else if (data.type === 'dash') {
-                        setupDash(data.videoUrl, data.drm);
-                    } else {
-                        setupHls(data.proxyUrl);
-                    }
-                }, remaining);
+                // Sin espera artificial: el loader se oculta cuando el manifest
+                // está listo (MANIFEST_PARSED) o al cargar el iframe/DASH.
+                if (data.type === 'iframe') {
+                    setupIframe(data.videoUrl);
+                } else if (data.type === 'dash') {
+                    setupDash(data.videoUrl, data.drm);
+                } else {
+                    setupHls(data.proxyUrl, data.tryDirect ? data.directUrl : null);
+                }
 
             } catch (err) {
                 console.error(err);
@@ -345,21 +368,44 @@
             }
         }
 
-        function setupHls(url) {
+        function setupHls(url, directUrl) {
             if (Hls.isSupported()) {
+                const tryingDirect = !!directUrl;
+                playbackMode = tryingDirect ? 'direct' : 'proxy';
+                let directFailed = false;
+                let directWatchdog = null;
+
                 const hls = new Hls({
                     enableWorker: true,
                     lowLatencyMode: true,
                     backBufferLength: 60,
                     liveSyncDurationCount: 3, // Mantenerse a 3 fragmentos del borde
                     liveMaxLatencyDurationCount: 10,
-                    manifestLoadingMaxRetry: 10,
-                    levelLoadingMaxRetry: 10,
-                    fragLoadingMaxRetry: 10
+                    // Si probamos el CDN directo, fallar rápido para caer a /proxy.
+                    manifestLoadingMaxRetry: tryingDirect ? 1 : 10,
+                    levelLoadingMaxRetry: tryingDirect ? 1 : 10,
+                    fragLoadingMaxRetry: tryingDirect ? 2 : 10
                 });
-                hls.loadSource(url);
+
+                const fallbackToProxy = () => {
+                    if (!tryingDirect || directFailed) return;
+                    directFailed = true;
+                    if (directWatchdog) { clearTimeout(directWatchdog); directWatchdog = null; }
+                    console.warn('[HLS] CDN directo no disponible; continuando por /proxy.');
+                    try { hls.destroy(); } catch (e) {}
+                    setupHls(url, null);
+                };
+
+                if (tryingDirect) {
+                    // Token atado a la IP del servidor / 403 / CORS: no bloquear
+                    // la señal más de 4s; el proxy sigue disponible.
+                    directWatchdog = setTimeout(fallbackToProxy, 4000);
+                }
+
+                hls.loadSource(tryingDirect ? directUrl : url);
                 hls.attachMedia(video);
                 hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                    if (directWatchdog) { clearTimeout(directWatchdog); directWatchdog = null; }
                     hideLoader();
                     video.play().catch(() => {});
                 });
@@ -368,6 +414,10 @@
                 hls.on(Hls.Events.ERROR, (event, data) => {
                     if (data.fatal) {
                         console.warn('[HLS] Error fatal detectado:', data.type);
+                        if (tryingDirect && !directFailed) {
+                            fallbackToProxy();
+                            return;
+                        }
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
                                 console.log('[HLS] Error de red. Intentando reconectar...');
@@ -413,7 +463,16 @@
                 }, 5000);
 
             } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-                video.src = url;
+                playbackMode = directUrl ? 'direct' : 'proxy';
+                if (directUrl) {
+                    video.addEventListener('error', function onDirectErr() {
+                        video.removeEventListener('error', onDirectErr);
+                        console.warn('[HLS] CDN directo no disponible; continuando por /proxy.');
+                        playbackMode = 'proxy';
+                        video.src = url;
+                    }, { once: true });
+                }
+                video.src = directUrl || url;
                 video.addEventListener('loadedmetadata', () => {
                     hideLoader();
                     video.play().catch(() => {});
