@@ -107,6 +107,17 @@ function resolveUrl(target, base) {
   return resolved.toString();
 }
 
+// Mapa de aliases de CDN de StreamWish:
+// cloudatacdn.com es el mismo backend que cdn-centaurus.com pero bloquea
+// IPs de servidor cuando se llama directamente. Se normaliza al alias que
+// sí responde (cdn-centaurus.com), manteniendo el mismo subdominio/nodo.
+function normalizeStreamwishCdn(url) {
+  return url.replace(
+    /^(https?:\/\/[a-z0-9]+)\.cloudatacdn\.com\b/i,
+    '$1.cdn-centaurus.com'
+  );
+}
+
 function rewriteM3u8(content, originalUrl, proxyBase, referer, cookie, embedUrl = '', directSegments = false) {
   const encodedReferer = encodeURIComponent(referer || '');
   const encodedCookie  = cookie ? `&cookie=${encodeURIComponent(cookie)}` : '';
@@ -118,7 +129,9 @@ function rewriteM3u8(content, originalUrl, proxyBase, referer, cookie, embedUrl 
     (line) => {
       line = line.trim();
       if (!line) return line;
-      const abs = resolveUrl(line, originalUrl);
+      let abs = resolveUrl(line, originalUrl);
+      // Normalizar cloudatacdn.com → cdn-centaurus.com (mismo nodo, alias que responde)
+      abs = normalizeStreamwishCdn(abs);
       
       // Bloqueo de anuncios
       const isAd = AD_BLOCKLIST.some(domain => abs.includes(domain));
@@ -141,7 +154,8 @@ function rewriteM3u8(content, originalUrl, proxyBase, referer, cookie, embedUrl 
   rewritten = rewritten.replace(
     /URI=["']([^"']+)["']/g,
     (match, captured) => {
-      const abs = resolveUrl(captured, originalUrl);
+      let abs = resolveUrl(captured, originalUrl);
+      abs = normalizeStreamwishCdn(abs);
       return `URI="${proxyBase}?url=${encodeURIComponent(abs)}&referer=${encodedReferer}${encodedCookie}${encodedEmbed}&forceM3u8=1"`;
     }
   );
@@ -279,7 +293,7 @@ async function streamwishSegmentSwap(swEmbedUrl, curSegUrl, curCookie, effRefere
   const swResult = await swService.extract(swEmbedUrl, true);
   if (!swResult || !swResult.videoUrl) throw new Error('re-extracción sin videoUrl');
 
-  const oldSeg = new URL(curSegUrl);
+  const oldSeg = new URL(normalizeStreamwishCdn(curSegUrl));
   const newMaster = new URL(swResult.videoUrl);
   // El host y los tokens rotan por extracción: trasplantar ambos al segmento
   oldSeg.host = newMaster.host;
@@ -308,6 +322,9 @@ async function proxyHandler(req, res, next) {
     let decodedUrl       = decodeURIComponent(url);
     let decodedReferer   = referer ? decodeURIComponent(referer) : '';
     let decodedCookie    = cookie ? decodeURIComponent(cookie) : '';
+    
+    // Normalizar alias de CDN de StreamWish que bloquean IPs de servidor
+    decodedUrl = normalizeStreamwishCdn(decodedUrl);
     
     let origin = '';
     try { origin = new URL(decodedUrl).origin; } catch {}
@@ -357,7 +374,7 @@ let targetOrigin = '';
     // Incluye los dominios *.cyou (hls3 de StreamWish) además de premilkyway (hls2).
     const isStreamwish =
       provider === 'streamwish' ||
-      /streamwish|hgcloud|premilkyway|auronamedicalgroup|digitalstorehouse|goldenfieldcreativeworks|cdn-centaurus|individualbranding\.cyou|\.cyou\/hls/.test(decodedUrl) ||
+      /streamwish|hgcloud|premilkyway|auronamedicalgroup|digitalstorehouse|goldenfieldcreativeworks|cdn-centaurus|cloudatacdn|individualbranding\.cyou|\.cyou\/hls/.test(decodedUrl) ||
       /streamwish|hgcloud/.test(decodedReferer);
     if (isStreamwish) {
       if (req.headers['x-forwarded-for']) headers['X-Forwarded-For'] = req.headers['x-forwarded-for'];
