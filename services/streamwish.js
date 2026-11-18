@@ -51,6 +51,13 @@ const STREAMWISH_DOMAINS = [
   'streamhg.com',
 ];
 
+// Hosts que son puertas de enlace/redirección y NO sirven el HTML del player
+// directamente. Cuando el usuario pasa una de estas URLs, saltamos al CDN
+// real directamente via los espejos limpios.
+// - hglink.to devuelve solo una página de loading (~819 bytes) que necesita
+//   JS del cliente (main.js) para funcionar → inútil para extracción HTTP.
+const GATEWAY_HOSTS = new Set(['hglink.to']);
+
 /**
  * Normaliza la URL al formato /e/<id> usando el mismo dominio.
  * Soporta rutas: /e/<id>  /v/<id>  /<id>
@@ -76,7 +83,8 @@ function isHlsUrl(url) {
   return /\.m3u8/i.test(url) ||
          /master\.txt/i.test(url) ||
          /\/hls\//i.test(url) ||
-         /playlist\.txt/i.test(url);
+         /playlist\.txt/i.test(url) ||
+         /\.urlset/i.test(url);  // StreamWish CDN: directorio .urlset/ contiene master.m3u8
 }
 
 /** Determina el type a devolver */
@@ -84,11 +92,46 @@ function guessType(url) {
   return isHlsUrl(url) ? 'm3u8' : 'mp4';
 }
 
-/* ── P.A.C.K.E.R decode compartido ─────────────────────────── */
-const PACKER_RE = /eval\(function\(p,a,c,k,e,d\).*?\}\s*\(\s*['"](.*?)['"]\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*['"](.*?)['"]\.split\(['"]\|['"]\)/s;
+/**
+ * Normaliza URLs HLS de los CDN de StreamWish:
+ * Las URLs hls3 (*.cyou, *.individualbranding.cyou) a veces llegan sin
+ * el archivo de playlist al final (terminan en .urlset en vez de .urlset/master.m3u8).
+ * Esta función añade el sufijo correcto.
+ */
+function fixHlsUrl(url) {
+  if (!url) return url;
+  // Si la URL termina en .urlset (con o sin / al final), añadir /master.m3u8
+  if (/\.urlset\/?$/i.test(url)) {
+    return url.replace(/\/?$/, '/master.m3u8');
+  }
+  return url;
+}
+
+/* ── P.A.C.K.E.R decode robusto ─────────────────────────── */
+//
+// PROBLEMA del PACKER_RE original con ['\"](.*?)['\"]  (lazy, mixed quotes):
+//   El payload del packer StreamWish usa comillas simples como delimitador
+//   externo ('payload') y comillas dobles dentro del JSON de los valores.
+//   El lazy .*? cierra al encontrar la primera " del JSON (en vez de la '
+//   del final), capturando solo el inicio del payload y dejando `dict`
+//   vacío → decodePacker devuelve null y parsePackerLinks queda sin links.
+//
+// SOLUCIÓN: Dos regex especializados, cada uno con su tipo de comilla fijo:
+//   PACKER_RE_SQ – payload entre comillas simples (caso real de StreamWish)
+//   PACKER_RE_DQ – payload entre comillas dobles   (variante alternativa)
+//
+// Ambos anclan al cierre del body packer con }\s*\( para no confundirse
+// con otros eval( en el script.
+
+// Comillas simples: }('payload',base,count,'dict'.split('|'))
+const PACKER_RE_SQ = /\}\s*\('([\s\S]+?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,'([^']*)'\s*\.split\('\|'\)\)/;
+// Comillas dobles:  }("payload",base,count,"dict".split("|"))
+const PACKER_RE_DQ = /\}\s*\("([\s\S]+?)"\s*,\s*(\d+)\s*,\s*(\d+)\s*,"([^"]*)"\s*\.split\("\|"\)\)/;
 
 function decodePacker(js) {
-  const match = js.match(PACKER_RE);
+  // Intentar comillas simples primero (StreamWish siempre usa SQ).
+  // Si no, intentar dobles como fallback.
+  const match = js.match(PACKER_RE_SQ) || js.match(PACKER_RE_DQ);
   if (!match) return null;
   try {
     let [_, payload, base, count, dict] = match;
@@ -97,7 +140,8 @@ function decodePacker(js) {
     const dictArr = dict.split('|');
 
     const dec = (c) => {
-      return (c < base ? '' : dec(parseInt(c / base))) + ((c % base) > 35 ? String.fromCharCode((c % base) + 29) : (c % base).toString(36));
+      return (c < base ? '' : dec(parseInt(c / base))) +
+             ((c % base) > 35 ? String.fromCharCode((c % base) + 29) : (c % base).toString(36));
     };
 
     while (count--) {
@@ -121,7 +165,7 @@ function decodePacker(js) {
  */
 function parsePackerLinks(js) {
   const cookiePairs = [];
-  for (const m of js.matchAll(/\$\.cookie\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]*)['"]/g)) {
+  for (const m of js.matchAll(/\$\.cookie\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]*)['\"]/g)) {
     const k = m[1].trim();
     if (k && !cookiePairs.some(p => p.startsWith(k + '='))) cookiePairs.push(`${k}=${m[2]}`);
   }
@@ -152,19 +196,19 @@ function tryDecodeEval(js) {
       try {
         const b64 = expr.match(/['"]([A-Za-z0-9+/=]+)['"]/)[1];
         const decoded = Buffer.from(b64, 'base64').toString('utf-8');
-        const urlMatch = decoded.match(/https?:\/\/[^\s"'<>]+(?:\.m3u8|master\.txt|playlist\.txt|\/hls\/)[^\s"'<>]*/i);
-        if (urlMatch) return urlMatch[0];
+        // Incluir .urlset como patrón válido de HLS (CDN hls3 de StreamWish)
+        const urlMatch = decoded.match(/https?:\/\/[^\s"'<>]+(?:\.m3u8|master\.txt|playlist\.txt|\/hls\/|\.urlset)[^\s"'<>]*/i);
+        if (urlMatch) return fixHlsUrl(urlMatch[0]);
       } catch { /* ignorar */ }
     }
   }
 
   // 2. Intentar P.A.C.K.E.R (Dean Edwards)
-  // eval(function(p,a,c,k,e,d){...}('payload', base, count, 'dict'.split('|')))
   const decodedPacker = decodePacker(js);
-  
   if (decodedPacker) {
-    const urlMatch = decodedPacker.match(/https?:\/\/[^\s"'<>]+(?:\.m3u8|master\.txt|playlist\.txt|\/hls\/)[^\s"'<>]*/i);
-    if (urlMatch) return urlMatch[0];
+    // Incluir .urlset como patrón válido de HLS
+    const urlMatch = decodedPacker.match(/https?:\/\/[^\s"'<>]+(?:\.m3u8|master\.txt|playlist\.txt|\/hls\/|\.urlset)[^\s"'<>]*/i);
+    if (urlMatch) return fixHlsUrl(urlMatch[0]);
   }
 
   return null;
@@ -205,32 +249,39 @@ async function extract(url, forceFresh = false) {
     return cached.result;
   }
 
-  // Espejos limpios sin Cloudflare agresivo proporcionados por el usuario
+  // Espejos limpios sin Cloudflare agresivo
   const CLEAN_MIRRORS = ['playnixes.com', 'hglamioz.com', 'medixiru.com'];
-  
-  // Agregamos el host original a la lista por si es nativo (ej. hgcloud.to o local)
-  const hostsToTry = [u.host, ...CLEAN_MIRRORS];
+
+  // Si el host original es un gateway (hglink.to → solo devuelve loading page),
+  // lo saltamos directamente y usamos solo los espejos limpios.
+  const hostsToTry = GATEWAY_HOSTS.has(u.host)
+    ? CLEAN_MIRRORS
+    : [u.host, ...CLEAN_MIRRORS];
   const uniqueHosts = [...new Set(hostsToTry)];
 
-  console.log(`[StreamWish] 🔍 Iniciando búsqueda rápida concurrente (Race) en espejos limpios...`);
+  console.log(`[StreamWish] 🔍 Iniciando búsqueda rápida concurrente (Race) en ${uniqueHosts.length} espejos...`);
 
   // Lanzar peticiones concurrentes a todos los espejos para un Failover rápido
   const fetchPromises = uniqueHosts.map(async (testHost) => {
       const testUrl = `https://${testHost}/e/${id}${u.search}`;
-      
+
       const response = await fetchWithRetry(testUrl, {
           referer: 'https://www.google.com/',
           origin: `https://${testHost}`,
-          timeout: 4500, // Timeout estricto de 4.5s
+          timeout: 4500,
           httpsAgent,
           httpAgent
-      }, 1); // 1 solo intento por espejo en la carrera
+      }, 1);
 
       const testHtml = response.data;
 
-      // Verificamos si el HTML es válido
-      if ((testHtml.includes('setup({') || testHtml.includes('eval(function') || testHtml.includes('sources:[')) && 
-          !testHtml.includes('Just a moment...') && !testHtml.includes('Page is loading')) {
+      // HTML válido: tiene JS del player, no es Cloudflare ni página de loading.
+      // También verificamos longitud mínima (la loading page de hglink.to es ~819 bytes).
+      if ((testHtml.includes('setup({') || testHtml.includes('eval(function') || testHtml.includes('sources:[')) &&
+          !testHtml.includes('Just a moment...') &&
+          !testHtml.includes('Page is loading') &&
+          !testHtml.includes('page is loading') &&
+          testHtml.length > 2000) {
           return {
               html: testHtml,
               finalOrigin: `https://${testHost}`,
@@ -238,7 +289,7 @@ async function extract(url, forceFresh = false) {
               host: testHost
           };
       }
-      throw new Error(`HTML no válido en espejo ${testHost}`);
+      throw new Error(`HTML no válido en espejo ${testHost} (${testHtml.length} bytes)`);
   });
 
   let html = '';
@@ -246,7 +297,6 @@ async function extract(url, forceFresh = false) {
   let finalEmbedUrl = '';
 
   try {
-      // Promise.any devuelve el primer espejo que responda exitosamente (el más rápido)
       const fastestResult = await Promise.any(fetchPromises);
       html = fastestResult.html;
       finalOrigin = fastestResult.finalOrigin;
@@ -260,11 +310,11 @@ async function extract(url, forceFresh = false) {
   const scripts = extractScripts(html);
   const hostToLog = new URL(finalEmbedUrl).host;
   const host = hostToLog;
-  
-  // Siempre forzamos el referer a streamwish.to para la reproducción, tal como indicó el usuario.
+
+  // Siempre forzamos el referer a streamwish.to para la reproducción.
   const origin = 'https://streamwish.to';
   const search = u.search;
-  
+
   console.log(`[StreamWish/${hostToLog}] 📄 HTML obtenido (${html.length} bytes), analizando...`);
 
   /* ── Estrategia 0: links.hls2 / links.hls3 (CDN real) ────── */
@@ -278,8 +328,11 @@ async function extract(url, forceFresh = false) {
   for (const key of ['hls2', 'hls3']) {
     if (!links[key]) continue;
     const raw = links[key].trim();
-    const cdn = raw.startsWith('http') ? raw : `https://${hostToLog}${raw.startsWith('/') ? '' : '/'}${raw}`;
-    if (!/[.]m3u8|master[.]txt|playlist[.]txt|\/hls\//i.test(cdn)) {
+    // Corregir URL y aplicar fixHlsUrl por si termina en .urlset sin /master.m3u8
+    let cdn = raw.startsWith('http') ? raw : `https://${hostToLog}${raw.startsWith('/') ? '' : '/'}${raw}`;
+    cdn = fixHlsUrl(cdn);
+
+    if (!isHlsUrl(cdn)) {
       console.log(`[StreamWish/${hostToLog}] ⏭️ ${key} no es HLS (${cdn.substring(0, 60)}...).`);
       continue;
     }
@@ -287,7 +340,7 @@ async function extract(url, forceFresh = false) {
       const probe = await fetchWithRetry(cdn, {
         referer: origin,
         origin: origin,
-        timeout: 2500,
+        timeout: 3000,
         httpsAgent,
         httpAgent,
       }, 1);
@@ -305,13 +358,48 @@ async function extract(url, forceFresh = false) {
     }
   }
 
+  /* ── Estrategia 0b: links.hls4 (ruta /stream/ del espejo) ── */
+  // Cuando los CDN reales (hls2/hls3) están bloqueados o caídos desde IPs
+  // de servidor, hls4 usa la ruta /stream/ del propio espejo que sirvió
+  // el HTML. Requiere cookies (file_id, aff) y referer del espejo.
+  // Se VALIDA con probe (#EXTM3U) para evitar variantes solo-anuncios.
+  if (links.hls4) {
+    const rawH4 = links.hls4.trim();
+    const h4 = rawH4.startsWith('http')
+      ? rawH4
+      : `https://${hostToLog}${rawH4.startsWith('/') ? '' : '/'}${rawH4}`;
+    if (/\.m3u8/i.test(h4)) {
+      try {
+        const mirrorReferer = `https://${hostToLog}/`;
+        const probe4 = await fetchWithRetry(h4, {
+          referer: mirrorReferer,
+          origin: `https://${hostToLog}`,
+          cookie: cookies || '',
+          timeout: 5000,
+          httpsAgent,
+          httpAgent,
+        }, 1);
+        const body4 = String(probe4.data || '');
+        if (body4.includes('#EXTM3U')) {
+          console.log(`[StreamWish/${hostToLog}] ✅ Estrategia 0b (links.hls4 espejo validado) → ${h4.substring(0, 80)}`);
+          const result = { videoUrl: h4, type: 'm3u8', referer: mirrorReferer, cookie: cookies || '' };
+          extractionCache.set(cacheKey, { timestamp: Date.now(), result });
+          return result;
+        } else {
+          console.log(`[StreamWish/${hostToLog}] ⏭️ hls4 respondió sin #EXTM3U (posible variante anuncios), continuando.`);
+        }
+      } catch (e) {
+        console.log(`[StreamWish/${hostToLog}] ⏭️ hls4 no responde: ${e.message || e.code}.`);
+      }
+    }
+  }
+
   /* ── Estrategia 1: jwplayer setup  ─────────────────────── */
-  // jwplayer("player").setup({sources:[{file:"..."}]})
   let m = scripts.match(
     /\.setup\s*\(\s*\{[^}]*?sources\s*:\s*\[\s*\{[^}]*?file\s*:\s*["']([^"']+)["']/is
   );
   if (m && m[1].startsWith('http')) {
-    let videoUrl = m[1];
+    let videoUrl = fixHlsUrl(m[1]);
     if (u.search && !videoUrl.includes('t=')) {
         videoUrl += (videoUrl.includes('?') ? '&' : '?') + u.search.substring(1);
     }
@@ -322,19 +410,19 @@ async function extract(url, forceFresh = false) {
   }
 
   /* ── Estrategia 2: file: "..." o file: '...' ────────────── */
-  // Captura m3u8, .txt con /hls/, master.txt, playlist.txt
   const filePatterns = [
     /file\s*:\s*["'](https?:\/\/[^"']*\.m3u8[^"']*)/i,
     /file\s*:\s*["'](https?:\/\/[^"']*master\.txt[^"']*)/i,
     /file\s*:\s*["'](https?:\/\/[^"']*playlist\.txt[^"']*)/i,
     /file\s*:\s*["'](https?:\/\/[^"']*\/hls\/[^"']+)/i,
+    /file\s*:\s*["'](https?:\/\/[^"']*\.urlset[^"']*)/i,
     /file\s*:\s*["'](https?:\/\/[^"']+\.mp4[^"']*)/i,
   ];
 
   for (const pat of filePatterns) {
     m = scripts.match(pat) || html.match(pat);
     if (m && m[1]) {
-      let videoUrl = m[1];
+      let videoUrl = fixHlsUrl(m[1]);
       if (search && !videoUrl.includes('t=')) {
           videoUrl += (videoUrl.includes('?') ? '&' : '?') + search.substring(1);
       }
@@ -348,7 +436,7 @@ async function extract(url, forceFresh = false) {
   /* ── Estrategia 3: eval(atob(...)) ofuscado ─────────────── */
   const evalDecoded = tryDecodeEval(scripts);
   if (evalDecoded) {
-    let videoUrl = evalDecoded;
+    let videoUrl = evalDecoded; // fixHlsUrl ya aplicado dentro de tryDecodeEval
     if (search && !videoUrl.includes('t=')) {
         videoUrl += (videoUrl.includes('?') ? '&' : '?') + search.substring(1);
     }
@@ -361,7 +449,7 @@ async function extract(url, forceFresh = false) {
   /* ── Estrategia 4: sources array completo ───────────────── */
   m = scripts.match(/sources\s*:\s*\[\s*\{[^[\]]*?file\s*:\s*["'](https?:\/\/[^"']+)/is);
   if (m && m[1]) {
-    let videoUrl = m[1];
+    let videoUrl = fixHlsUrl(m[1]);
     if (search && !videoUrl.includes('t=')) {
         videoUrl += (videoUrl.includes('?') ? '&' : '?') + search.substring(1);
     }
@@ -372,9 +460,9 @@ async function extract(url, forceFresh = false) {
   }
 
   /* ── Estrategia 5: cualquier URL con /hls/ o .txt en el HTML */
-  const hlsInHtml = html.match(/https?:\/\/[^\s"'<>]*(?:\/hls\/|master\.txt|playlist\.txt)[^\s"'<>]*/i);
+  const hlsInHtml = html.match(/https?:\/\/[^\s"'<>]*(?:\/hls\/|master\.txt|playlist\.txt|\.urlset)[^\s"'<>]*/i);
   if (hlsInHtml) {
-    let videoUrl = hlsInHtml[0];
+    let videoUrl = fixHlsUrl(hlsInHtml[0]);
     if (search && !videoUrl.includes('t=')) {
         videoUrl += (videoUrl.includes('?') ? '&' : '?') + search.substring(1);
     }
@@ -387,7 +475,7 @@ async function extract(url, forceFresh = false) {
   /* ── Estrategia 6: cualquier m3u8 en todo el documento ──── */
   const anyM3u8 = html.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/i);
   if (anyM3u8) {
-    let videoUrl = anyM3u8[0];
+    let videoUrl = fixHlsUrl(anyM3u8[0]);
     if (search && !videoUrl.includes('t=')) {
         videoUrl += (videoUrl.includes('?') ? '&' : '?') + search.substring(1);
     }

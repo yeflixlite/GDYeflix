@@ -435,33 +435,46 @@
         hlsInstance = new Hls({ 
           enableWorker: true,
           lowLatencyMode: false,
-          backBufferLength: 90,
+          // Buffer agresivo: pre-carga hasta 60s para absorber caídas de conexión
+          backBufferLength: 60,
           maxBufferLength: 60,
           maxMaxBufferLength: 120,
-          maxBufferSize: 60 * 1024 * 1024,
-          fragLoadingTimeOut: tryingDirect ? 8000 : 20000,
-          manifestLoadingTimeOut: tryingDirect ? 8000 : 20000,
-          levelLoadingTimeOut: tryingDirect ? 8000 : 20000,
-          fragLoadingMaxRetry: tryingDirect ? 2 : 5,
-          manifestLoadingMaxRetry: tryingDirect ? 1 : 4,
-          levelLoadingMaxRetry: tryingDirect ? 1 : 4,
-          nudgeOffset: 0.1,
-          nudgeMaxRetries: 5,
+          maxBufferSize: 80 * 1024 * 1024,  // 80 MB en RAM
+          // Tiempos de carga: más tolerantes para conexiones lentas
+          fragLoadingTimeOut: tryingDirect ? 10000 : 30000,
+          manifestLoadingTimeOut: tryingDirect ? 10000 : 20000,
+          levelLoadingTimeOut: tryingDirect ? 10000 : 20000,
+          // Reintentos: más intentos y con backoff progresivo
+          fragLoadingMaxRetry: tryingDirect ? 3 : 8,
+          manifestLoadingMaxRetry: tryingDirect ? 2 : 5,
+          levelLoadingMaxRetry: tryingDirect ? 2 : 5,
+          fragLoadingRetryDelay: 500,
+          fragLoadingMaxRetryTimeout: 8000,
+          // Anti-tirones: nudge más agresivo para recuperar stream atascado
+          nudgeOffset: 0.3,
+          nudgeMaxRetries: 8,
+          // Inicio rápido: comienza a reproducir con solo 2s de buffer inicial
+          maxBufferHole: 0.5,
+          startLevel: -1,       // Auto: elige la calidad según el ancho de banda
+          abrEwmaDefaultEstimate: 1_000_000, // Empieza asumiendo 1 Mbps (conservador)
+          abrBandWidthFactor: 0.8,           // Usa 80% del BW medido para ser conservador
+          abrBandWidthUpFactor: 0.5,         // Sube calidad más lentamente
+          abrMaxWithRealBitrate: true,
         });
 
         // Si estamos probando el HLS directo del proveedor y falla en red
-        // (CORS/403/tokens caducos) o tarda más de 6s, pasamos al proxy.
+        // (CORS/403/tokens caducos) o tarda más de 12s, pasamos al proxy.
         if (fallbackUrl) {
           const current = hlsInstance;
           let usedFallback = false;
           let watchdog = setTimeout(() => {
             if (usedFallback) return;
             usedFallback = true;
-            addLog('El directo tardó demasiado. Pasando por proxy...', 'err');
+            addLog('El directo tardó demasiado (12s). Pasando por proxy...', 'err');
             if (current) current.destroy();
             hlsInstance = null;
             initPlayer(fallbackUrl, type, showImmediately);
-          }, 6000);
+          }, 12000);
           current.on(Hls.Events.ERROR, function(_evt, data) {
             if (usedFallback) return;
             if (data.fatal && data.type === Hls.ErrorTypes.NETWORK_ERROR) {

@@ -107,7 +107,7 @@ function resolveUrl(target, base) {
   return resolved.toString();
 }
 
-function rewriteM3u8(content, originalUrl, proxyBase, referer, cookie, embedUrl = '') {
+function rewriteM3u8(content, originalUrl, proxyBase, referer, cookie, embedUrl = '', directSegments = false) {
   const encodedReferer = encodeURIComponent(referer || '');
   const encodedCookie  = cookie ? `&cookie=${encodeURIComponent(cookie)}` : '';
   const encodedEmbed   = embedUrl ? `&embed_url=${encodeURIComponent(embedUrl)}` : '';
@@ -354,9 +354,10 @@ let targetOrigin = '';
     // StreamWish: los espejos /stream/ y los CDNs son sensibles a la IP real
     // del cliente (rate-limit de "IP dual"): reenviamos la IP desde Vercel.
     // En VOE estropea la comprobación de IP y causa 403, por eso solo aquí.
+    // Incluye los dominios *.cyou (hls3 de StreamWish) además de premilkyway (hls2).
     const isStreamwish =
       provider === 'streamwish' ||
-      /streamwish|hgcloud|premilkyway|auronamedicalgroup|digitalstorehouse|goldenfieldcreativeworks/.test(decodedUrl) ||
+      /streamwish|hgcloud|premilkyway|auronamedicalgroup|digitalstorehouse|goldenfieldcreativeworks|cdn-centaurus|individualbranding\.cyou|\.cyou\/hls/.test(decodedUrl) ||
       /streamwish|hgcloud/.test(decodedReferer);
     if (isStreamwish) {
       if (req.headers['x-forwarded-for']) headers['X-Forwarded-For'] = req.headers['x-forwarded-for'];
@@ -364,12 +365,13 @@ let targetOrigin = '';
     }
 
     // ── MEJORA 3: Timeout diferenciado ───────────────────────
-    // M3U8/playlists son archivos pequeños → fallar rápido (8s)
-    // Segmentos de video pueden ser pesados → más tiempo (15s)
+    // M3U8/playlists son archivos pequeños → fallar rápido
+    // Segmentos de video pueden ser pesados → más tiempo para conexiones lentas
     const isSegment = decodedUrl.includes('.ts') || 
                       decodedUrl.includes('.m4s') ||
                       decodedUrl.includes('.mp4');
-    const timeout = isM3u8Request ? (isStreamwish ? 20_000 : 8_000) : (isSegment ? 15_000 : 20_000);
+    // StreamWish: manifest 20s, segmentos 25s (conexiones lentas necesitan más margen)
+    const timeout = isM3u8Request ? (isStreamwish ? 20_000 : 10_000) : (isSegment ? 25_000 : 20_000);
 
     let upstream;
     try {
