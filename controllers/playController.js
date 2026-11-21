@@ -114,7 +114,21 @@ async function playHandler(req, res, next) {
         ? `&provider=streamwish&embed_url=${encodeURIComponent(decodedUrl)}`
         : '';
     
-    let proxyUrl = `/proxy?url=${encodedVideoUrl}&referer=${encodedReferer}${encodedCookie ? `&cookie=${encodedCookie}` : ''}${isHlsTxt ? '&forceM3u8=1' : ''}${wrapParam}${swParams}`;
+    // ── Segmentos directos (StreamWish / HGCloud) ─────────────
+    // Verificado desde un navegador real: premilkyway responde el master y los
+    // segmentos con CORS abierto y el token NO está atado a la IP. El manifest
+    // se sigue sirviendo por Vercel (validación + hot-swap), pero los .ts los
+    // pide el navegador al CDN → Vercel solo factura el playlist (~KB).
+    // Si un nodo bloqueara CORS, el reproductor cae a proxyUrlAll (todo proxeado).
+    const directSegments =
+      (provider === 'streamwish' || provider === 'hgcloud') &&
+      result.type === 'm3u8' &&
+      process.env.PROXY_SEGMENTS !== 'true';
+
+    let proxyUrl = `/proxy?url=${encodedVideoUrl}&referer=${encodedReferer}${encodedCookie ? `&cookie=${encodedCookie}` : ''}${isHlsTxt ? '&forceM3u8=1' : ''}${wrapParam}${swParams}${directSegments ? '&directSegments=1' : ''}`;
+    const proxyUrlAll = directSegments
+      ? proxyUrl.replace('&directSegments=1', '')
+      : null;
 
     // ÓPTIMO DE BANDA (VidHide / Filemoon): el proveedor ya
     // entrega un HLS/m3u8 completo y reproducible, así que el reproductor puede
@@ -146,7 +160,9 @@ async function playHandler(req, res, next) {
     return res.json({
       videoUrl : result.videoUrl,
       proxyUrl,
+      proxyUrlAll,
       directPlay,
+      directSegments,
       type     : result.type,
       provider,
       method,
