@@ -13,6 +13,7 @@ const cors    = require('cors');
 const path    = require('path');
 
 const { embedHandler } = require('./controllers/embedController');
+const { embedGuard } = require('./utils/accessGuard');
 const { proxyMetricsMiddleware, metricsRouter } = require('./utils/metrics');
 
 const app  = express();
@@ -47,7 +48,8 @@ app.get('/live', (req, res) => {
 });
 
 // Ruta para compartir/embedear: /v?url=...
-app.get('/v', embedHandler);
+// Protegida: solo se abre si la petición viene de Yeflix (o del propio proxy).
+app.get('/v', embedGuard, embedHandler);
 
 // ── Ruta raíz  ────────────────────────────────────────────────
 app.get('/', (req, res) => {

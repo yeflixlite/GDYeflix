@@ -64,6 +64,8 @@ const PROVIDERS = {
     /moonplayer\.net/i,
     /bysejikuar\.com/i,
     /bysesukior\.com/i,
+    /bysekoze\.com/i,
+    /byse\.(sx|com|to)/i,
     /398fitus\.com/i,
   ],
   goodstream: [
