@@ -13,6 +13,7 @@ const http                = require('http');
 const https               = require('https');
 const zlib                = require('zlib');
 const { getMediaHeaders, getBrowserHeaders } = require('../utils/browserHeaders');
+const { playbackPath, verifyToken, tokenAllowedForRequest } = require('../utils/playbackToken');
 
 // CONFIGURACIÓN DE AHORRO DE BANDA
 // Si es 'false', los segmentos (.ts) se cargarán directo del CDN original.
@@ -118,11 +119,32 @@ function normalizeStreamwishCdn(url) {
   );
 }
 
-function rewriteM3u8(content, originalUrl, proxyBase, referer, cookie, embedUrl = '', directSegments = false) {
-  const encodedReferer = encodeURIComponent(referer || '');
-  const encodedCookie  = cookie ? `&cookie=${encodeURIComponent(cookie)}` : '';
-  const encodedEmbed   = embedUrl ? `&embed_url=${encodeURIComponent(embedUrl)}` : '';
-  
+function rewriteM3u8(content, originalUrl, ctx) {
+  const referer  = ctx.referer  || '';
+  const cookie   = ctx.cookie   || '';
+  const embedUrl = ctx.embedUrl || '';
+
+  // Campos que viajan en cada token hijo. `e` hereda la caducidad del manifest,
+  // así los segmentos mueren junto con el enlace del que salieron.
+  const inherited = {
+    r: referer,
+    c: cookie,
+    b: embedUrl,
+    p: ctx.provider || '',
+    s: ctx.sid || '',
+    e: ctx.exp || 0,
+  };
+  // Memo: una playlist repite la misma URL en varias líneas; se firma una vez.
+  const memo = new Map();
+  const linkTo = (abs, extra) => {
+    const key = abs + (extra && extra.f ? '|f' : '');
+    const hit = memo.get(key);
+    if (hit) return hit;
+    const path = playbackPath({ ...inherited, u: abs, ...(extra || {}) });
+    memo.set(key, path);
+    return path;
+  };
+
   // 1. Líneas de segmentos
   let rewritten = content.replace(
     /^(?!#)(.+)$/gm,
@@ -146,7 +168,7 @@ function rewriteM3u8(content, originalUrl, proxyBase, referer, cookie, embedUrl 
           return abs;
       }
       
-      return `${proxyBase}?url=${encodeURIComponent(abs)}&referer=${encodedReferer}${encodedCookie}${encodedEmbed}`;
+      return linkTo(abs);
     }
   );
 
@@ -156,7 +178,7 @@ function rewriteM3u8(content, originalUrl, proxyBase, referer, cookie, embedUrl 
     (match, captured) => {
       let abs = resolveUrl(captured, originalUrl);
       abs = normalizeStreamwishCdn(abs);
-      return `URI="${proxyBase}?url=${encodeURIComponent(abs)}&referer=${encodedReferer}${encodedCookie}${encodedEmbed}&forceM3u8=1"`;
+      return `URI="${linkTo(abs, { f: 1 })}"`;
     }
   );
 
@@ -313,9 +335,9 @@ async function streamwishSegmentSwap(swEmbedUrl, curSegUrl, curCookie, effRefere
   return { upstream, decodedUrl: newSegUrl };
 }
 
-async function proxyHandler(req, res, next) {
+async function handleProxy(req, res, params) {
   try {
-    const { url, referer = '', cookie = '', forceM3u8 = '0', wrapM3u8 = '', provider = '', embed_url = '' } = req.query;
+    const { url, referer = '', cookie = '', forceM3u8 = '0', wrapM3u8 = '', provider = '', embed_url = '', sid = '', exp = 0 } = params;
 
     if (!url) return res.status(400).end();
 
@@ -342,7 +364,7 @@ async function proxyHandler(req, res, next) {
 
     // ── MEJORA 2: Servir desde caché si existe ────────────────
     if (isM3u8Request) {
-        const cached = getCached(decodedUrl);
+        const cached = getCached(decodedUrl + '|' + sid);
         if (cached) {
             res.status(200);
             res.setHeader('Access-Control-Allow-Origin', '*');
@@ -576,7 +598,14 @@ let targetOrigin = '';
         }
       }
 
-      processed = rewriteM3u8(body, decodedUrl, '/proxy', decodedReferer, decodedCookie, swEmbedUrl);
+      processed = rewriteM3u8(body, decodedUrl, {
+        referer: decodedReferer,
+        cookie: decodedCookie,
+        embedUrl: swEmbedUrl,
+        provider: provider || (isStreamwish ? 'streamwish' : ''),
+        sid,
+        exp: Number(exp) || 0,
+      });
       break;
     }
 
@@ -591,16 +620,19 @@ let targetOrigin = '';
         const bwMap     = { '1080p': '4000000', '720p': '2000000', '480p': '1000000', '360p': '500000' };
         const bw        = bwMap[levelName] || '2000000';
         // La playlist real ya está reescrita con rutas de proxy; la apuntamos directamente
-        const innerUrl  = `/proxy?url=${encodeURIComponent(decodedUrl)}&referer=${encodeURIComponent(decodedReferer)}${decodedCookie ? `&cookie=${encodeURIComponent(decodedCookie)}` : ''}${swEmbedUrl ? `&embed_url=${encodeURIComponent(swEmbedUrl)}` : ''}&forceM3u8=1`;
+        const innerUrl  = playbackPath({
+          u: decodedUrl, r: decodedReferer, c: decodedCookie, b: swEmbedUrl,
+          p: provider || (isStreamwish ? 'streamwish' : ''), s: sid, f: 1, e: Number(exp) || 0,
+        });
         processed = [
           '#EXTM3U',
           '#EXT-X-VERSION:3',
           `#EXT-X-STREAM-INF:BANDWIDTH=${bw},RESOLUTION=${res2},NAME="${levelName}"`,
           innerUrl,
         ].join('\n');
-        setCache(decodedUrl + '?wrap=' + levelName, processed);
+        setCache(decodedUrl + '?wrap=' + levelName + '|' + sid, processed);
       } else if (processed.includes('#EXT-X-STREAM-INF') || processed.includes('#EXT-X-MEDIA')) {
-        setCache(decodedUrl, processed);
+        setCache(decodedUrl + '|' + sid, processed);
       }
     }
 
@@ -639,4 +671,54 @@ function sendCompressed(req, res, text) {
     }
 }
 
-module.exports = { proxyHandler };
+/**
+ * GET /proxy?url=...  (compatibilidad)
+ * Desactivado por defecto: exponía la URL real del CDN, el referer y la
+ * cookie en devtools. Se puede reactivar temporalmente con
+ * PROXY_ALLOW_LEGACY=true si algo antiguo dependiera de esta forma.
+ */
+async function proxyHandler(req, res) {
+  if (process.env.PROXY_ALLOW_LEGACY !== 'true') {
+    res.status(403);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.end(JSON.stringify({ ok: false, error: 'Enlace antiguo deshabilitado. Usa el reproductor.' }));
+  }
+  return handleProxy(req, res, req.query);
+}
+
+/**
+ * GET /p/<token>  –  enlaces opacos, caducados y atados al reproductor.
+ * El token va cifrado (AES-256-GCM): no se puede leer la URL del CDN ni
+ * modificarla, y caduca junto con la reproducción.
+ */
+async function proxyTokenHandler(req, res) {
+  const payload = verifyToken(req.params.token);
+  if (!payload) {
+    res.status(403);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.end(JSON.stringify({ ok: false, error: 'Enlace de reproducción inválido o caducado.' }));
+  }
+
+  if (!tokenAllowedForRequest(req, payload)) {
+    res.status(403);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.end(JSON.stringify({ ok: false, error: 'Este enlace solo funciona dentro de Yeflix.' }));
+  }
+
+  return handleProxy(req, res, {
+    url: encodeURIComponent(payload.u),
+    referer: encodeURIComponent(payload.r || ''),
+    cookie: encodeURIComponent(payload.c || ''),
+    embed_url: encodeURIComponent(payload.b || ''),
+    provider: payload.p || '',
+    forceM3u8: payload.f ? '1' : '0',
+    wrapM3u8: payload.w || '',
+    sid: payload.s || '',
+    exp: String(payload.e || 0),
+  });
+}
+
+module.exports = { proxyHandler, proxyTokenHandler, rewriteM3u8 };

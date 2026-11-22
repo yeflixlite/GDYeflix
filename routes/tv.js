@@ -9,6 +9,7 @@
 
 const express = require('express');
 const router = express.Router();
+const { playbackPath, newSessionId } = require('../utils/playbackToken');
 
 // Mapa de servicios de TV (Lazy Loading)
 const TV_SERVICES = {
@@ -34,10 +35,13 @@ router.get('/extract', async (req, res) => {
         const service = TV_SERVICES[id]();
         const result = await service.extract();
 
-        // Construir URL de proxy
-        const encodedUrl = encodeURIComponent(result.videoUrl);
-        const encodedReferer = encodeURIComponent(result.referer || '');
-        const proxyUrl = `/proxy?url=${encodedUrl}&referer=${encodedReferer}`;
+        // Enlace de reproducción: URL real y referer viajan cifrados en el token
+        const proxyUrl = playbackPath({
+            u: result.videoUrl,
+            r: result.referer || '',
+            p: id,
+            s: newSessionId(),
+        });
 
         // ── Modo directo con fallback ─────────────────────────────
         // El CDN de TV (ftlly) responde Access-Control-Allow-Origin: * → el
