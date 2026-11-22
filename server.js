@@ -22,8 +22,36 @@ const PORT = process.env.PORT || 3000;
 // Configurar confianza en el proxy para Render/HTTPS
 app.set('trust proxy', true);
 
-// ── Middlewares globales ──────────────────────────────────────
-app.use(cors({ origin: '*', methods: ['GET', 'HEAD', 'OPTIONS'] }));
+// ── CORS ──────────────────────────────────────────────────────
+// Solo los dominios de Yeflix y los propios proxies pueden consumir la API
+// desde un navegador. Antes era '*': cualquier web podía incrustar el proxy
+// y gastar el ancho de banda. Las peticiones sin Origin (servidor, curl,
+// mismo origen) siguen pasando.
+function originAllowed(origin) {
+  const extra = String(process.env.PROXY_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().toLowerCase())
+    .filter(Boolean);
+
+  let host = '';
+  try { host = new URL(origin).hostname.toLowerCase(); } catch { return false; }
+
+  if (extra.includes(origin.toLowerCase())) return true;
+  return (
+    host === 'yeflix.bond' || host.endsWith('.yeflix.bond') ||
+    host.endsWith('.lovestoblog.com') ||
+    host.endsWith('.vercel.app')
+  );
+}
+
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin) return cb(null, true);
+    return cb(null, originAllowed(origin));
+  },
+  methods: ['GET', 'HEAD', 'OPTIONS'],
+  optionsSuccessStatus: 204,
+}));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -36,7 +64,8 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // ── Rutas de la API ───────────────────────────────────────────
 app.use('/play',  require('./routes/play'));
-app.use('/proxy', require('./routes/proxy'));
+app.use('/p',     require('./routes/playback'));   // enlaces opacos de reproducción
+app.use('/proxy', require('./routes/proxy'));      // forma antigua (desactivada por defecto)
 app.use('/metrics', metricsRouter());
 app.use('/extract', require('./routes/extract'));
 app.use('/fetch', require('./routes/fetch'));   // Proxy HTML ligero para PelisJuanita

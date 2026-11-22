@@ -11,6 +11,7 @@
 
 const { detectProvider }   = require('../utils/urlDetector');
 const { tryExpandShortcut } = require('../utils/shortcut');
+const { playbackPath, newSessionId } = require('../utils/playbackToken');
 
 /** Mapa proveedor → servicio HTTP (Lazy loaded inside handler) */
 let HTTP_SERVICE_MAP = null;
@@ -98,21 +99,25 @@ async function playHandler(req, res, next) {
       }
     }
 
-    // Construye la URL de proxy (relativa para evitar problemas de HTTPS/Mixed Content)
-    const encodedVideoUrl = encodeURIComponent(result.videoUrl);
-    const encodedReferer  = encodeURIComponent(result.referer || '');
-    const encodedCookie   = encodeURIComponent(result.cookie || '');
+    // Enlace de reproducción: los datos del origen (URL del CDN, referer,
+    // cookie, embed) viajan CIFRADOS dentro del token, nunca como query string.
     const isHlsTxt        = /\.txt(\?|$)/i.test(result.videoUrl);
-    // wrapLevel: cuando el servicio indica que el m3u8 es single-level (sin #EXT-X-STREAM-INF)
-    // el proxy generará un master sintético con la calidad indicada (ej. "720p")
-    const wrapParam       = result.wrapLevel ? `&wrapM3u8=${encodeURIComponent(result.wrapLevel)}` : '';
+    const sid             = newSessionId();
     // streamwish/hgcloud: el espejo /stream/ es intermitente. El proxy necesita
     // saber el proveedor (para el reenvío XFF) y el embed original (para poder
     // re-extraer en caliente si el manifest cae con ECONNABORTED/404).
-    const swParams =
-      (provider === 'streamwish' || provider === 'hgcloud')
-        ? `&provider=streamwish&embed_url=${encodeURIComponent(decodedUrl)}`
-        : '';
+    const tokenFields = {
+      u : result.videoUrl,
+      r : result.referer || '',
+      c : result.cookie  || '',
+      b : (provider === 'streamwish' || provider === 'hgcloud') ? decodedUrl : '',
+      p : provider,
+      f : isHlsTxt ? 1 : 0,
+      s : sid,
+    };
+    // wrapLevel: cuando el servicio indica que el m3u8 es single-level (sin
+    // #EXT-X-STREAM-INF) el proxy genera un master sintético con esa calidad.
+    if (result.wrapLevel) tokenFields.w = result.wrapLevel;
     
     // ── Segmentos directos (StreamWish / HGCloud) ─────────────
     // Verificado desde un navegador real: premilkyway responde el master y los
@@ -125,9 +130,9 @@ async function playHandler(req, res, next) {
       result.type === 'm3u8' &&
       process.env.PROXY_SEGMENTS !== 'true';
 
-    let proxyUrl = `/proxy?url=${encodedVideoUrl}&referer=${encodedReferer}${encodedCookie ? `&cookie=${encodedCookie}` : ''}${isHlsTxt ? '&forceM3u8=1' : ''}${wrapParam}${swParams}${directSegments ? '&directSegments=1' : ''}`;
+    const proxyUrl = playbackPath(tokenFields);
     const proxyUrlAll = directSegments
-      ? proxyUrl.replace('&directSegments=1', '')
+      ? playbackPath({ ...tokenFields, d: 1 })
       : null;
 
     // ÓPTIMO DE BANDA (VidHide / Filemoon): el proveedor ya

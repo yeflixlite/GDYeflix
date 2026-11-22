@@ -9,6 +9,7 @@
 
 const { detectProvider }    = require('../utils/urlDetector');
 const { tryExpandShortcut } = require('../utils/shortcut');
+const { playbackPath, newSessionId } = require('../utils/playbackToken');
 const streamwish            = require('../services/streamwish');
 const filemoon              = require('../services/filemoon');
 const voe                   = require('../services/voe');
@@ -85,11 +86,15 @@ async function extractHandler(req, res, next) {
     const isHlsTxt = /\.txt(\?|$)/i.test(videoUrl) &&
                      (type === 'm3u8' || /\/hls\/|master|playlist/i.test(videoUrl));
 
-    // SOLUCIÓN DEFINITIVA: Usar ruta relativa. 
-    // Esto evita que el navegador se queje de Mixed Content (HTTP vs HTTPS).
-    const proxyUrl = `/proxy?url=${encodeURIComponent(videoUrl)}` +
-                     `&referer=${encodeURIComponent(referer)}` +
-                     (isHlsTxt ? '&forceM3u8=1' : '');
+    // Ruta relativa (evita Mixed Content) y con los datos del origen cifrados
+    // dentro del token: en devtools solo se ve /p/v1.xxxxx
+    const proxyUrl = playbackPath({
+      u: videoUrl,
+      r: referer,
+      p: provider,
+      f: isHlsTxt ? 1 : 0,
+      s: newSessionId(),
+    });
 
     return res.json({
       ok: true,
