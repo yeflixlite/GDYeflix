@@ -90,17 +90,15 @@ function tryUnpack(js, baseOrigin) {
                 if (k[c]) p = p.replace(new RegExp('\\b' + eFunc(c) + '\\b', 'g'), k[c]);
             }
             
-            // Prioridad 1: URL absoluta m3u8 del CDN (ej. dramiyos-cdn.com).
-            // Este CDN responde con Access-Control-Allow-Origin: * y sin exigencia
-            // de referer, así que el reproductor puede consumirlo DESDE EL NAVEGADOR
-            // (directPlay) y sus segmentos NO pasan por el proxy.
-            const urlMatch = p.match(/https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*/i);
-            if (urlMatch) return urlMatch[0];
-
-            // Prioridad 2: URL relativa /stream/ (local del espejo, sin expiración).
-            // Solo como respaldo: el CDN absoluto no siempre aparece en todos los espejos.
+            // Prioridad 1: URL relativa /stream/ (hls4) servida localmente por el espejo (morencius/minochinos).
+            // Esta ruta es la oficial preferida por el reproductor de VidHide (links.hls4 || links.hls2).
+            // Es de ultra alta velocidad (~300ms por segmento) y no sufre el throttling severo de acek-cdn.
             const relStreamMatch = p.match(/["'](\/stream\/[^"'\\]+\.m3u8[^"'\\]*)["']/i);
             if (relStreamMatch && baseOrigin) return baseOrigin + relStreamMatch[1];
+
+            // Prioridad 2: URL absoluta m3u8 del CDN (hls2 / acek-cdn / dramiyos) como respaldo
+            const urlMatch = p.match(/https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*/i);
+            if (urlMatch) return urlMatch[0];
         }
     } catch(e) {}
     return null;
@@ -116,7 +114,7 @@ function extractScripts(html) {
     return parts.join('\n');
 }
 
-async function extract(url) {
+async function extract(url, forceFresh = false) {
     const embedUrl = normalizeUrl(url);
     const u        = new URL(embedUrl);
     const origin   = u.origin;
@@ -127,18 +125,16 @@ async function extract(url) {
     // CACHE CHECK
     const cacheKey = id + search;
     const cached = extractionCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
+    if (!forceFresh && cached && Date.now() - cached.timestamp < CACHE_TTL) {
         console.log(`[VidHide] ⚡ Resultado obtenido de CACHE en memoria para ID: ${id}`);
         return cached.result;
     }
 
-    // Espejos limpios de VidHide
+    // Espejos limpios y activos de VidHide (se eliminaron vsharea.com y vidhide.com por estar caídos)
     const CLEAN_MIRRORS = [
         'morencius.com',
         'minochinos.com',
-        'callistanise.com',
-        'vsharea.com',
-        'vidhide.com'
+        'callistanise.com'
     ];
     
     let hostsToTry = [host, ...CLEAN_MIRRORS];
