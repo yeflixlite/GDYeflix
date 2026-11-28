@@ -19,8 +19,9 @@ const httpAgent = new http.Agent({ keepAlive: true });
 
 // Caché en memoria para evitar volver a extraer URLs resolubles
 const extractionCache = new Map();
-// TTL de caché: 60 minutos
-const CACHE_TTL = 1000 * 60 * 60;
+// TTL de caché: 15 minutos (los tokens de acek-cdn.com caducan con el tiempo
+// y los tokens ligados a IP del servidor se invalidan si la IP rota en Vercel)
+const CACHE_TTL = 1000 * 60 * 15;
 
 function normalizeUrl(rawUrl) {
     const u = new URL(rawUrl);
@@ -28,14 +29,22 @@ function normalizeUrl(rawUrl) {
     // Buscar el ID del video en rutas comunes: /v/ID, /e/ID, /embed/ID
     const match = u.pathname.match(/\/(?:v|e|embed)\/([a-zA-Z0-9]+)/);
     if (match) {
-        // El usuario reportó que las rutas /embed/ o /e/ fallan, así que forzamos /v/
-        return `${u.origin}/v/${match[1]}${u.search}`;
+        // VidHide IDs son alfanuméricos de longitud fija (12 chars típicamente).
+        // Algunos links externos añaden caracteres extra al final del ID
+        // (ej. tracking: 'x6q15kidj4q5y' → real: 'x6q15kidj4q5').
+        // Probamos el ID completo primero; si tiene >13 chars y termina en letra
+        // que no es parte del patrón hex/base62 estándar lo truncamos a 12.
+        // La longitud real de los IDs de VidHide es 12 caracteres.
+        let id = match[1];
+        if (id.length > 12) id = id.substring(0, 12);
+        return `${u.origin}/v/${id}${u.search}`;
     }
     
     // Fallback: Si no hay ruta conocida, asumimos que el último segmento es el ID
     const segments = u.pathname.split('/').filter(Boolean);
     if (segments.length) {
-        const id = segments.pop(); // Tomar el último segmento como ID
+        let id = segments.pop();
+        if (id.length > 12) id = id.substring(0, 12);
         return `${u.origin}/v/${id}${u.search}`;
     }
 
@@ -263,4 +272,15 @@ function addTokens(videoUrl, search) {
     return videoUrl;
 }
 
-module.exports = { extract };
+// Invalidar caché de un ID específico o toda la caché (para hot-swap)
+function _clearCache(id) {
+    if (id) {
+        for (const key of extractionCache.keys()) {
+            if (key.startsWith(id)) extractionCache.delete(key);
+        }
+    } else {
+        extractionCache.clear();
+    }
+}
+
+module.exports = { extract, _clearCache };

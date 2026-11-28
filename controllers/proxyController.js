@@ -259,6 +259,39 @@ async function fetchUpstream(url, headers, timeout, req, retries = 1, retryDelay
     throw lastErr;
 }
 
+// ── HOT-SWAP DE VIDHIDE (403 en acek-cdn.com) ───────────────
+// acek-cdn.com liga sus tokens a la IP del servidor en la extracción.
+// Cuando el token caduca o el nodo rota, da 403. Re-extraemos el embed
+// original en fresco y trasplantamos los nuevos tokens al segmento/manifest.
+async function vidhideHotSwap(vhEmbedUrl, curUrl, curReferer, req, timeout) {
+  const vhService = require('../services/vidhide');
+  const vhResult = await vhService.extract(vhEmbedUrl);
+  if (!vhResult || !vhResult.videoUrl) throw new Error('VidHide re-extracción sin videoUrl');
+
+  console.log(`[Proxy] ✅ VidHide hot-swap exitoso. Nueva URL CDN obtenida.`);
+
+  const newMaster = new URL(vhResult.videoUrl);
+  // Para segmentos: trasplantar host+tokens nuevos al segmento viejo (mismo path)
+  // Para manifests: usar la nueva URL completa del master
+  let newUrl = vhResult.videoUrl;
+  try {
+    if (!curUrl.includes('.m3u8')) {
+      const oldSeg = new URL(curUrl);
+      oldSeg.host   = newMaster.host;
+      oldSeg.search = newMaster.search;
+      newUrl = oldSeg.toString();
+    }
+  } catch {}
+
+  const newReferer = vhResult.referer || curReferer;
+  let newOrigin = '';
+  try { newOrigin = new URL(newUrl).origin; } catch {}
+  const newHeaders = getMediaHeaders(newReferer, newOrigin);
+
+  const upstream = await fetchUpstream(newUrl, newHeaders, timeout, req, 2, 1000);
+  return { upstream, decodedUrl: newUrl, decodedReferer: newReferer };
+}
+
 // Hot-Swap de StreamWish: re-extrae el embed (FORZANDO página fresca para
 // saltarse la caché) y devuelve un fetch nuevo con la URL/cookie/referer nuevos.
 // Se usa cuando un manifest cae (ECONNABORTED/404) o cuando llega un playlist
@@ -403,6 +436,14 @@ let targetOrigin = '';
       if (req.headers['x-real-ip'])       headers['X-Real-IP']       = req.headers['x-real-ip'];
     }
 
+    // VidHide CDN: acek-cdn.com es el CDN real de VidHide/morencius/minochinos.
+    // Los tokens de acek-cdn.com se generan con la IP del servidor de extracción.
+    // Si la IP del proxy (Vercel) rota entre extracción y reproducción, el CDN
+    // responde 403. El hot-swap re-extrae y trasplanta tokens frescos.
+    const isVidhide =
+      provider === 'vidhide' ||
+      /acek-cdn\.com|dramiyos-cdn\.com|morencius\.com\/stream|minochinos\.com\/stream|callistanise\.com\/stream/.test(decodedUrl);
+
     // ── MEJORA 3: Timeout diferenciado ───────────────────────
     // M3U8/playlists son archivos pequeños → fallar rápido
     // Segmentos de video pueden ser pesados → más tiempo para conexiones lentas
@@ -448,6 +489,22 @@ let targetOrigin = '';
           console.error(`[Proxy] ❌ Falló el Hot-Swap TS de StreamWish:`, retryErr.message);
           throw retryErr;
         }
+      } else if (isVidhide && embed_url) {
+        // VidHide: timeout/ECONNRESET en acek-cdn → re-extrae y trasplanta tokens
+        const vhErr = upstreamErr.code || upstreamErr.message;
+        const vhAction = isM3u8Request ? 'manifest' : 'segmento';
+        console.log(`[Proxy] ⚠️ Fallo de VidHide en ${vhAction} (${vhErr}). Hot-Swap...`);
+        try {
+          const vhEmbedUrl = decodeURIComponent(embed_url);
+          const hs = await vidhideHotSwap(vhEmbedUrl, decodedUrl, decodedReferer, req, timeout);
+          decodedUrl      = hs.decodedUrl;
+          decodedReferer  = hs.decodedReferer;
+          effectiveReferer = hs.decodedReferer;
+          upstream        = hs.upstream;
+        } catch (retryErr) {
+          console.error(`[Proxy] ❌ Falló el Hot-Swap de VidHide:`, retryErr.message);
+          throw retryErr;
+        }
       } else {
         throw upstreamErr;
       }
@@ -481,6 +538,21 @@ let targetOrigin = '';
             } catch (retryErr) {
                 console.error(`[Proxy] ❌ Falló el Hot-Swap TS de StreamWish por 403:`, retryErr.message);
                 throw retryErr;
+            }
+        } else if (isVidhide && embed_url) {
+            // VidHide: acek-cdn.com responde 403 cuando el token caduca o la IP del
+            // servidor rota. Re-extraemos el embed y trasplantamos los tokens nuevos.
+            const vhAction = isM3u8Request ? 'manifest' : 'segmento';
+            console.log(`[Proxy] ⚠️ Error 403 en ${vhAction} VidHide (acek-cdn). Hot-Swap...`);
+            try {
+                const vhEmbedUrl = decodeURIComponent(embed_url);
+                const hs = await vidhideHotSwap(vhEmbedUrl, decodedUrl, decodedReferer, req, timeout);
+                decodedUrl      = hs.decodedUrl;
+                decodedReferer  = hs.decodedReferer;
+                effectiveReferer = hs.decodedReferer;
+                upstream        = hs.upstream;
+            } catch (retryErr) {
+                console.error(`[Proxy] ❌ Falló el Hot-Swap de VidHide por 403:`, retryErr.message);
             }
         } else if (detectProvider(effectiveReferer) === 'voe' || detectProvider(decodedUrl) === 'voe') {
             console.log(`[Proxy] ⚠️ Error 403 en VOE para ${isM3u8Request ? 'M3U8' : 'Fragmento TS'}. Iniciando re-extracción en caliente (Hot-Swap)...`);

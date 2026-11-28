@@ -103,14 +103,13 @@ async function playHandler(req, res, next) {
     // cookie, embed) viajan CIFRADOS dentro del token, nunca como query string.
     const isHlsTxt        = /\.txt(\?|$)/i.test(result.videoUrl);
     const sid             = newSessionId();
-    // streamwish/hgcloud: el espejo /stream/ es intermitente. El proxy necesita
-    // saber el proveedor (para el reenvío XFF) y el embed original (para poder
-    // re-extraer en caliente si el manifest cae con ECONNABORTED/404).
+    // streamwish/hgcloud/vidhide: el proxy necesita saber el embed original
+    // para poder re-extraer en caliente (hot-swap) si el CDN da 403 a mitad del video.
     const tokenFields = {
       u : result.videoUrl,
       r : result.referer || '',
       c : result.cookie  || '',
-      b : (provider === 'streamwish' || provider === 'hgcloud') ? decodedUrl : '',
+      b : (provider === 'streamwish' || provider === 'hgcloud' || provider === 'vidhide') ? decodedUrl : '',
       p : provider,
       f : isHlsTxt ? 1 : 0,
       s : sid,
@@ -135,29 +134,23 @@ async function playHandler(req, res, next) {
       ? playbackPath({ ...tokenFields, d: 1 })
       : null;
 
-    // ÓPTIMO DE BANDA (VidHide / Filemoon): el proveedor ya
-    // entrega un HLS/m3u8 completo y reproducible, así que el reproductor puede
-    // consumir ese HLS DIRECTAMENTE desde el CDN del proveedor (sus segmentos NO
-    // pasan por Vercel, Data Transfer ≈ 0). El proxy solo se usa como respaldo si
-    // el navegador bloquea el directo (CORS/403/tokens).
+    // ÓPTIMO DE BANDA: algunos CDNs permiten carga directa (CORS abierto, sin
+    // IP-binding). El proxy sigue siendo el respaldo si el directo falla.
     //
-    // VOE excluido (16/09/2026): su CDN *.cloudwindow-route.com ya NO responde
-    // Access-Control-Allow-Origin desde el navegador y los tokens quedan ligados
-    // a la IP del servidor → 403/CORS en directo. Todo el tráfico VOE pasa por
-    // /proxy (con hot-swap en caso de 403).
+    // VOE excluido (16/09/2026): CDN ligado a IP del servidor → 403/CORS directo.
+    // StreamWish/HGCloud excluido (25/09/2026): misma razón.
     //
-    // StreamWish/HGCloud excluido (25/09/2026): sus CDNs (premilkyway.com,
-    // auronamedicalgroup.*, digitalstorehouse.*, ...) usan TLS-fingerprinting
-    // que bloquea peticiones del servidor y ya no envían ACAO al navegador. Y el
-    // espejo /stream/ tampoco envía ACAO → TODO el tráfico pasa por /proxy con
-    // las cookies (file_id/aff/ref_url) y el referer del espejo.
+    // VidHide EXCLUIDO (28/11/2026): acek-cdn.com devuelve tokens ligados a la IP
+    // del servidor en la extracción. El navegador (IP diferente) recibe 403 después
+    // de que el token caduca o en nodos que validan IP. Además el CORS del CDN
+    // acek-cdn.com es ACAO:* solo para URLs frescas con token correcto; una URL
+    // caducada da 403 sin ACAO → el browser lo interpreta como CORS fail y muestra
+    // el error en consola. TODO el tráfico VidHide pasa por /proxy (hot-swap incluido).
     //
-    // VidHide: m3u8 absoluto de dramiyos-cdn.com (ACAO: * y sin exigencia de
-    // referer) → directo OK.
     // Filemoon: m3u8 de *.r66nv9ed.com (ACAO: * en master/variante/segmento,
-    // sin cifrado EXT-X-KEY) → directo OK.
+    // sin cifrado EXT-X-KEY, sin IP-binding) → directo OK.
     const directPlay =
-      (provider === 'vidhide'    || provider === 'filemoon') &&
+      provider === 'filemoon' &&
       result.type === 'm3u8';
 
     // ── FIN DE LÓGICA INLINE BYPASS (REMOVIDO POR CORS/RELATIVE_PATH ISSUES) ──
