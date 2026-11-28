@@ -33,7 +33,7 @@ const DIRECT_DOMAINS = [
     'r66nv9ed.com',
     // VidHide MIRRORS: cuando el m3u8 usa /stream/ del mirror, los segmentos
     // los sirve el mismo mirror con CORS abierto (no el CDN acek/dramiyos)
-    'minochinos.com', 'callistanise.com', 'vsharea.com', 'vidhidepro.com', 'vidhide.com',
+    'morencius.com', 'minochinos.com', 'callistanise.com', 'vsharea.com', 'vidhidepro.com', 'vidhide.com',
     // Otros CDNs sin restricciones conocidas
     'doodstream.com', 'dood.re',
     'filemoon.sx', 'googleusercontent.com', 'cloudfront.net',
@@ -262,10 +262,12 @@ async function fetchUpstream(url, headers, timeout, req, retries = 1, retryDelay
 // ── HOT-SWAP DE VIDHIDE (403 en acek-cdn.com) ───────────────
 // acek-cdn.com liga sus tokens a la IP del servidor en la extracción.
 // Cuando el token caduca o el nodo rota, da 403. Re-extraemos el embed
-// original en fresco y trasplantamos los nuevos tokens al segmento/manifest.
+// original en fresco (forzando página fresca para evitar caché) y trasplantamos
+// los nuevos tokens al segmento/manifest.
 async function vidhideHotSwap(vhEmbedUrl, curUrl, curReferer, req, timeout) {
   const vhService = require('../services/vidhide');
-  const vhResult = await vhService.extract(vhEmbedUrl);
+  // Forzar extracción fresca para saltarse la caché que contiene la URL/token que falló
+  const vhResult = await vhService.extract(vhEmbedUrl, true);
   if (!vhResult || !vhResult.videoUrl) throw new Error('VidHide re-extracción sin videoUrl');
 
   console.log(`[Proxy] ✅ VidHide hot-swap exitoso. Nueva URL CDN obtenida.`);
@@ -450,17 +452,20 @@ let targetOrigin = '';
     const isSegment = decodedUrl.includes('.ts') || 
                       decodedUrl.includes('.m4s') ||
                       decodedUrl.includes('.mp4');
-    // StreamWish: manifest 20s, segmentos 25s (conexiones lentas necesitan más margen)
-    const timeout = isM3u8Request ? (isStreamwish ? 20_000 : 10_000) : (isSegment ? 25_000 : 20_000);
+    // StreamWish y VidHide: manifest 20s/12s, segmentos 30s (conexiones lentas y CDNs con throttling necesitan margen)
+    const timeout = isM3u8Request ? (isStreamwish ? 20_000 : 12_000) : ((isStreamwish || isVidhide) ? 30_000 : 20_000);
 
     let upstream;
     try {
-      // StreamWish: más reintentos y con un lapso entre ellos para esquivar
-      // el throttling por ráfagas. Los TS fallan rápido (2 intentos): si el
-      // nodo estrangula, el hot-swap con token fresco recupera antes.
-      const swRetries = isStreamwish ? (isSegment ? 2 : 3) : 1;
-      upstream = await fetchUpstream(decodedUrl, headers, timeout, req, swRetries, isStreamwish ? 1200 : 0);
+      // StreamWish: más reintentos y lapso para throttling. VidHide: 2 intentos con 400ms.
+      const vhRetries = isVidhide ? 2 : 1;
+      const swRetries = isStreamwish ? (isSegment ? 2 : 3) : vhRetries;
+      upstream = await fetchUpstream(decodedUrl, headers, timeout, req, swRetries, isStreamwish ? 1200 : (isVidhide ? 400 : 0));
     } catch (upstreamErr) {
+      // Si la conexión fue cancelada o el cliente ya se desconectó, no hacer hot-swap innecesario
+      if (req.destroyed || req.closed || axios.isCancel(upstreamErr) || upstreamErr.code === 'ERR_CANCELED') {
+        return;
+      }
       // StreamWish: los espejos /stream/ (playnixes/hglamioz/medixiru) responden en
       // ráfagas agresivas (ECONNABORTED/404 ~50%). Si un manifest cae, re-extraemos
       // el embed original (FORZANDO página fresca para saltarnos la caché) y
@@ -620,6 +625,17 @@ let targetOrigin = '';
       res.setHeader('Content-Type', contentType);
       const forwardHeaders = ['content-length','content-range','accept-ranges','last-modified','etag'];
       forwardHeaders.forEach(h => { if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]); });
+
+      // Liberar el stream de axios si el cliente cierra la conexión antes de terminar
+      req.on('close', () => {
+        if (upstream.data && !upstream.data.destroyed) {
+          upstream.data.destroy();
+        }
+      });
+      upstream.data.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+      });
+
       upstream.data.pipe(res);
       return;
     }

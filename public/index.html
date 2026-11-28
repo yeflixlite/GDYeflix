@@ -435,26 +435,26 @@
         hlsInstance = new Hls({ 
           enableWorker: true,
           lowLatencyMode: false,
-          // Buffer agresivo: pre-carga hasta 60s para absorber caídas de conexión
-          backBufferLength: 60,
-          maxBufferLength: 60,
-          maxMaxBufferLength: 120,
-          maxBufferSize: 80 * 1024 * 1024,  // 80 MB en RAM
-          // Tiempos de carga: más tolerantes para conexiones lentas
-          fragLoadingTimeOut: tryingDirect ? 10000 : 30000,
+          // Buffer balanceado: 30s de anticipación evita saturar la conexión
+          // y descarga de manera fluida y continua sin estrangular el servidor.
+          backBufferLength: 30,
+          maxBufferLength: 30,
+          maxMaxBufferLength: 60,
+          maxBufferSize: 60 * 1024 * 1024,
+          // Tiempos de carga tolerantes
+          fragLoadingTimeOut: tryingDirect ? 10000 : 35000,
           manifestLoadingTimeOut: tryingDirect ? 10000 : 20000,
           levelLoadingTimeOut: tryingDirect ? 10000 : 20000,
-          // Reintentos: más intentos y con backoff progresivo
-          fragLoadingMaxRetry: tryingDirect ? 3 : 8,
+          // Reintentos con backoff progresivo
+          fragLoadingMaxRetry: tryingDirect ? 3 : 6,
           manifestLoadingMaxRetry: tryingDirect ? 2 : 5,
           levelLoadingMaxRetry: tryingDirect ? 2 : 5,
-          fragLoadingRetryDelay: 500,
-          fragLoadingMaxRetryTimeout: 8000,
-          // Anti-tirones: nudge más agresivo para recuperar stream atascado
-          nudgeOffset: 0.3,
-          nudgeMaxRetries: 8,
-          // Inicio rápido: comienza a reproducir con solo 2s de buffer inicial
-          maxBufferHole: 0.5,
+          fragLoadingRetryDelay: 1000,
+          fragLoadingMaxRetryTimeout: 10000,
+          // Anti-tirones: mayor tolerancia a micro-huecos en los streams HLS
+          nudgeOffset: 0.5,
+          nudgeMaxRetries: 10,
+          maxBufferHole: 1.5,
           startLevel: -1,       // Auto: elige la calidad según el ancho de banda
           abrEwmaDefaultEstimate: 1_000_000, // Empieza asumiendo 1 Mbps (conservador)
           abrBandWidthFactor: 0.8,           // Usa 80% del BW medido para ser conservador
