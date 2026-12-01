@@ -73,8 +73,8 @@ function tryDecodeEval(js) {
     return null;
 }
 
-function tryUnpack(js, baseOrigin) {
-    // Unpacker para p,a,c,k,e,d con soporte de URLs relativas
+function unpackCandidates(js, baseOrigin) {
+    // Unpacker para p,a,c,k,e,d que extrae todas las fuentes disponibles (hls4, hls2)
     if (!js.includes('p,a,c,k,e,d')) return null;
     try {
         const pMatch = js.match(/}\s*\(\s*'([\s\S]+?)',\s*(\d+),\s*(\d+),\s*'([\s\S]+?)'\.split\('\|'\)\)\)/);
@@ -89,16 +89,14 @@ function tryUnpack(js, baseOrigin) {
             while (c--) {
                 if (k[c]) p = p.replace(new RegExp('\\b' + eFunc(c) + '\\b', 'g'), k[c]);
             }
-            
-            // Prioridad 1: URL relativa /stream/ (hls4) servida localmente por el espejo (morencius/minochinos).
-            // Esta ruta es la oficial preferida por el reproductor de VidHide (links.hls4 || links.hls2).
-            // Es de ultra alta velocidad (~300ms por segmento) y no sufre el throttling severo de acek-cdn.
-            const relStreamMatch = p.match(/["'](\/stream\/[^"'\\]+\.m3u8[^"'\\]*)["']/i);
-            if (relStreamMatch && baseOrigin) return baseOrigin + relStreamMatch[1];
 
-            // Prioridad 2: URL absoluta m3u8 del CDN (hls2 / acek-cdn / dramiyos) como respaldo
+            const relStreamMatch = p.match(/["'](\/stream\/[^"'\\]+\.m3u8[^"'\\]*)["']/i);
+            const hls4 = (relStreamMatch && baseOrigin) ? (baseOrigin + relStreamMatch[1]) : null;
+
             const urlMatch = p.match(/https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*/i);
-            if (urlMatch) return urlMatch[0];
+            const hls2 = urlMatch ? urlMatch[0] : null;
+
+            if (hls4 || hls2) return { hls4, hls2 };
         }
     } catch(e) {}
     return null;
@@ -229,12 +227,60 @@ async function extract(url, forceFresh = false) {
         return result;
     }
 
-    // Pasamos finalOrigin para que las URLs relativas /stream/ se resuelvan correctamente
-    const unpacked = tryUnpack(scripts, finalOrigin);
-    if (unpacked) {
-        const result = { videoUrl: unpacked, type: guessType(unpacked), referer: finalOrigin };
-        extractionCache.set(cacheKey, { timestamp: Date.now(), result });
-        return result;
+    // Validar en paralelo hls4 (/stream/ del espejo: rápido y sin consumo de banda en Vercel)
+    // y hls2 (acek-cdn.com: respaldo cuando /stream/ devuelve 504/timeout).
+    // Si hls2 apunta a un subdominio acek-cdn lento/caído, probamos también el nodo sano
+    // conocido (o5czhgnohwluyzcb.acek-cdn.com) con los mismos tokens.
+    const packed = unpackCandidates(scripts, finalOrigin);
+    if (packed) {
+        const candidates = [];
+        if (packed.hls4) candidates.push({ key: 'hls4', url: packed.hls4, timeout: 3000 });
+        if (packed.hls2) {
+            candidates.push({ key: 'hls2', url: packed.hls2, timeout: 3500 });
+            if (/acek-cdn\.com/i.test(packed.hls2) && !/o5czhgnohwluyzcb\.acek-cdn\.com/i.test(packed.hls2)) {
+                const healthyUrl = packed.hls2.replace(/https?:\/\/[^.]+\.acek-cdn\.com/i, 'https://o5czhgnohwluyzcb.acek-cdn.com');
+                candidates.push({ key: 'hls2_fallback', url: healthyUrl, timeout: 3500 });
+            }
+        }
+
+        const probes = await Promise.allSettled(
+            candidates.map(async ({ key, url: candUrl, timeout: candTimeout }) => {
+                const probe = await fetchWithRetry(candUrl, {
+                    referer: finalOrigin,
+                    origin: finalOrigin,
+                    timeout: candTimeout,
+                    httpsAgent,
+                    httpAgent
+                }, 1);
+                const body = String(probe.data || '');
+                if (!body.includes('#EXTM3U')) {
+                    throw new Error(`sin #EXTM3U (status=${probe.status})`);
+                }
+                return { key, url: candUrl, body };
+            })
+        );
+
+        const hls4Hit     = probes.find(r => r.status === 'fulfilled' && r.value.key === 'hls4');
+        const hls2Hit     = probes.find(r => r.status === 'fulfilled' && r.value.key === 'hls2');
+        const anyHit      = hls4Hit || hls2Hit || probes.find(r => r.status === 'fulfilled');
+
+        if (anyHit) {
+            const chosen = anyHit.value;
+            console.log(`[VidHide/${host}] ✅ Fuente validada (${chosen.key}) → ${chosen.url.substring(0, 75)}`);
+            const result = { videoUrl: chosen.url, type: guessType(chosen.url), referer: finalOrigin, masterBody: chosen.body };
+            extractionCache.set(cacheKey, { timestamp: Date.now(), result });
+            return result;
+        }
+
+        probes.forEach((r, idx) => {
+            const key = candidates[idx].key;
+            const reason = r.reason ? (r.reason.message || r.reason.code) : 'desconocido';
+            console.log(`[VidHide/${host}] ⏭️ ${key} falló validación: ${reason}`);
+        });
+
+        const cdnErr = new Error(`Los servidores de video de VidHide para este enlace no responden en este momento (${host}).`);
+        cdnErr.cdnDown = true;
+        throw cdnErr;
     }
 
     m = scripts.match(/sources\s*:\s*\[\s*\{[^[\]]*?file\s*:\s*["'](https?:\/\/[^"']+)/is);
