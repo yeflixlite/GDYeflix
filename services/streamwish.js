@@ -52,11 +52,16 @@ const STREAMWISH_DOMAINS = [
 ];
 
 // Hosts que son puertas de enlace/redirección y NO sirven el HTML del player
-// directamente. Cuando el usuario pasa una de estas URLs, saltamos al CDN
-// real directamente via los espejos limpios.
-// - hglink.to devuelve solo una página de loading (~819 bytes) que necesita
-//   JS del cliente (main.js) para funcionar → inútil para extracción HTTP.
-const GATEWAY_HOSTS = new Set(['hglink.to']);
+// directamente (devuelven un shell de ~452-819 bytes con main.js).
+// Cuando el usuario pasa una de estas URLs, saltamos directo a los espejos limpios.
+const GATEWAY_HOSTS = new Set([
+  'hglink.to',
+  'streamwish.to',
+  'hgcloud.to',
+  'dhcplay.com',
+  'strwish.com',
+  'cybervynx.com',
+]);
 
 /**
  * Normaliza la URL al formato /e/<id> usando el mismo dominio.
@@ -249,11 +254,21 @@ async function extract(url, forceFresh = false) {
     return cached.result;
   }
 
-  // Espejos limpios sin Cloudflare agresivo
-  const CLEAN_MIRRORS = ['playnixes.com', 'hglamioz.com', 'medixiru.com'];
+  // Espejos limpios y activos sin Cloudflare agresivo (ordenados por menor latencia observada)
+  const CLEAN_MIRRORS = [
+    'audinifer.com',
+    'vibuxer.com',
+    'embedwish.com',
+    'hanerix.com',
+    'wishonly.site',
+    'hglamioz.com',
+    'playnixes.com',
+    'medixiru.com',
+    'cdnwish.com',
+  ];
 
-  // Si el host original es un gateway (hglink.to → solo devuelve loading page),
-  // lo saltamos directamente y usamos solo los espejos limpios.
+  // Si el host original es un gateway (hglink.to, streamwish.to, etc. → solo loading page),
+  // lo saltamos directamente y usamos los espejos activos.
   const hostsToTry = GATEWAY_HOSTS.has(u.host)
     ? CLEAN_MIRRORS
     : [u.host, ...CLEAN_MIRRORS];
@@ -273,10 +288,10 @@ async function extract(url, forceFresh = false) {
           httpAgent
       }, 1);
 
-      const testHtml = response.data;
+      const testHtml = String(response.data || '');
 
       // HTML válido: tiene JS del player, no es Cloudflare ni página de loading.
-      // También verificamos longitud mínima (la loading page de hglink.to es ~819 bytes).
+      // También verificamos longitud mínima (la loading page de hglink.to es ~452-819 bytes).
       if ((testHtml.includes('setup({') || testHtml.includes('eval(function') || testHtml.includes('sources:[')) &&
           !testHtml.includes('Just a moment...') &&
           !testHtml.includes('Page is loading') &&
@@ -317,52 +332,70 @@ async function extract(url, forceFresh = false) {
 
   console.log(`[StreamWish/${hostToLog}] 📄 HTML obtenido (${html.length} bytes), analizando...`);
 
-  /* ── Estrategia 0: links.hls2 / links.hls3 (CDN real) ────── */
-  // El objeto `links` del packer trae los CDN auténticos: hls2 (premilkyway.com)
-  // y hls3 (bestonlinecourses.cyou y similares). Estos responden a nuestro
-  // servidor únicamente con Referer: https://streamwish.to/ (la cookie no es
-  // necesaria: los tokens t/s/e ya van en la URL). Como algunos nodos están
-  // caídos, VALIDAMOS el master (#EXTM3U) antes de aceptar y si falla pasamos
-  // al siguiente CDN; al final queda el fallback hls4 del espejo.
+  /* ── Estrategia 0: links.hls2 / links.hls3 (CDN real en paralelo) ────── */
+  // El objeto `links` del packer trae los CDN auténticos: hls2 (premilkyway.com /
+  // cdn-centaurus.com) y hls3 (master.txt). Probamos ambos EN PARALELO con
+  // timeout corto (3s) para no rebasar el límite de 10s de Vercel cuando un nodo
+  // esté caído. Preferimos hls2 si ambos responden válido (#EXTM3U).
   const { links, cookies } = parsePackerLinks(scripts);
-  for (const key of ['hls2', 'hls3']) {
-    if (!links[key]) continue;
-    const raw = links[key].trim();
-    // Corregir URL y aplicar fixHlsUrl por si termina en .urlset sin /master.m3u8
-    let cdn = raw.startsWith('http') ? raw : `https://${hostToLog}${raw.startsWith('/') ? '' : '/'}${raw}`;
-    cdn = fixHlsUrl(cdn);
+  const hasPackerLinks = Boolean(links.hls2 || links.hls3 || links.hls4);
 
-    if (!isHlsUrl(cdn)) {
-      console.log(`[StreamWish/${hostToLog}] ⏭️ ${key} no es HLS (${cdn.substring(0, 60)}...).`);
-      continue;
-    }
-    try {
-      const probe = await fetchWithRetry(cdn, {
-        referer: origin,
-        origin: origin,
-        timeout: 3000,
-        httpsAgent,
-        httpAgent,
-      }, 1);
-      const probeBody = String(probe.data || '');
-      if (!probeBody.includes('#EXTM3U')) {
-        console.log(`[StreamWish/${hostToLog}] ⏭️ ${key} respondió pero sin #EXTM3U; probando siguiente.`);
-        continue;
+  const cdnCandidates = ['hls2', 'hls3']
+    .map((key) => {
+      if (!links[key]) return null;
+      const raw = links[key].trim();
+      let cdn = raw.startsWith('http') ? raw : `https://${hostToLog}${raw.startsWith('/') ? '' : '/'}${raw}`;
+      cdn = fixHlsUrl(cdn);
+      if (!isHlsUrl(cdn)) {
+        console.log(`[StreamWish/${hostToLog}] ⏭️ ${key} no es HLS (${cdn.substring(0, 60)}...).`);
+        return null;
       }
+      return { key, cdn };
+    })
+    .filter(Boolean);
+
+  if (cdnCandidates.length > 0) {
+    const probeResults = await Promise.allSettled(
+      cdnCandidates.map(async ({ key, cdn }) => {
+        const probe = await fetchWithRetry(cdn, {
+          referer: origin,
+          origin: origin,
+          timeout: 3000,
+          httpsAgent,
+          httpAgent,
+        }, 1);
+        const probeBody = String(probe.data || '');
+        if (!probeBody.includes('#EXTM3U')) {
+          throw new Error(`sin #EXTM3U (status=${probe.status})`);
+        }
+        return { key, cdn, probeBody };
+      })
+    );
+
+    // Preferir hls2 sobre hls3 si ambos respondieron válido
+    const hls2Hit = probeResults.find(r => r.status === 'fulfilled' && r.value.key === 'hls2');
+    const anyHit  = hls2Hit || probeResults.find(r => r.status === 'fulfilled');
+
+    if (anyHit) {
+      const { key, cdn, probeBody } = anyHit.value;
       console.log(`[StreamWish/${hostToLog}] ✅ Estrategia 0 (links.${key} CDN real, master validado) → ${cdn.substring(0, 80)}`);
-      const result = { videoUrl: cdn, type: 'm3u8', referer: origin, cookie: '' };
+      const result = { videoUrl: cdn, type: 'm3u8', referer: origin, cookie: '', masterBody: probeBody };
       extractionCache.set(cacheKey, { timestamp: Date.now(), result });
       return result;
-    } catch (e) {
-      console.log(`[StreamWish/${hostToLog}] ⏭️ links.${key} no responde (nodo caído): ${e.message || e.code}.`);
     }
+
+    probeResults.forEach((r, idx) => {
+      const key = cdnCandidates[idx].key;
+      const reason = r.reason ? (r.reason.message || r.reason.code) : 'desconocido';
+      console.log(`[StreamWish/${hostToLog}] ⏭️ links.${key} falló validación: ${reason}.`);
+    });
   }
 
   /* ── Estrategia 0b: links.hls4 (ruta /stream/ del espejo) ── */
   // Cuando los CDN reales (hls2/hls3) están bloqueados o caídos desde IPs
   // de servidor, hls4 usa la ruta /stream/ del propio espejo que sirvió
   // el HTML. Requiere cookies (file_id, aff) y referer del espejo.
-  // Se VALIDA con probe (#EXTM3U) para evitar variantes solo-anuncios.
+  // Se VALIDA con probe (#EXTM3U) con timeout acotado (3.5s) para evitar colgar Vercel.
   if (links.hls4) {
     const rawH4 = links.hls4.trim();
     const h4 = rawH4.startsWith('http')
@@ -375,23 +408,32 @@ async function extract(url, forceFresh = false) {
           referer: mirrorReferer,
           origin: `https://${hostToLog}`,
           cookie: cookies || '',
-          timeout: 5000,
+          timeout: 3500,
           httpsAgent,
           httpAgent,
         }, 1);
         const body4 = String(probe4.data || '');
         if (body4.includes('#EXTM3U')) {
           console.log(`[StreamWish/${hostToLog}] ✅ Estrategia 0b (links.hls4 espejo validado) → ${h4.substring(0, 80)}`);
-          const result = { videoUrl: h4, type: 'm3u8', referer: mirrorReferer, cookie: cookies || '' };
+          const result = { videoUrl: h4, type: 'm3u8', referer: mirrorReferer, cookie: cookies || '', masterBody: body4 };
           extractionCache.set(cacheKey, { timestamp: Date.now(), result });
           return result;
         } else {
-          console.log(`[StreamWish/${hostToLog}] ⏭️ hls4 respondió sin #EXTM3U (posible variante anuncios), continuando.`);
+          console.log(`[StreamWish/${hostToLog}] ⏭️ hls4 respondió sin #EXTM3U (posible variante anuncios).`);
         }
       } catch (e) {
         console.log(`[StreamWish/${hostToLog}] ⏭️ hls4 no responde: ${e.message || e.code}.`);
       }
     }
+  }
+
+  // Si el packer sí traía el bloque `links` (hls2/hls3/hls4) y NINGUNO entregó
+  // un #EXTM3U válido, NO caemos en Estrategia 3/5/6 porque volverían a extraer
+  // el mismo link hls2 muerto del mismo script y lo guardarían en caché 60 min.
+  if (hasPackerLinks) {
+    const cdnErr = new Error(`El servidor CDN de StreamWish para este video no responde en este momento (${hostToLog}).`);
+    cdnErr.cdnDown = true;
+    throw cdnErr;
   }
 
   /* ── Estrategia 1: jwplayer setup  ─────────────────────── */

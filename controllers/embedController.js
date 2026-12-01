@@ -1169,6 +1169,21 @@ async function embedHandler(req, res, next) {
                         startStreaming(fallbackUrl, type);
                     }
                 });
+            } else {
+                const currentHls = hls;
+                let recoveredMedia = false;
+                currentHls.on(Hls.Events.ERROR, (_evt, data) => {
+                    if (!data.fatal) return;
+                    if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
+                        recoveredMedia = true;
+                        currentHls.recoverMediaError();
+                        return;
+                    }
+                    loader.style.display = 'none';
+                    buffering.classList.remove('visible');
+                    errorView.style.display = 'flex';
+                    errorText.textContent = 'No se pudo cargar el video desde el servidor de origen.';
+                });
             }
 
             hls.loadSource(streamUrl);
@@ -1243,12 +1258,11 @@ async function embedHandler(req, res, next) {
                 }
             }
 
-            // Loader ágil: 3s mínimos de pre-buffer en segundo plano (para que
-            // hls.js detecte/descargue más TS mientras tanto). Se oculta antes
-            // si el video ya puede reproducirse, y jamás pasa del tope de 4s
-            // (así nunca queda colgado).
-            const MIN_LOADER_MS = 3000;
-            const MAX_LOADER_MS = 5000;
+            // Loader ágil: 1s mínimo de pre-buffer en segundo plano (para que
+            // hls.js detecte/descargue el arranque). Se oculta en cuanto canplay
+            // dispara tras 1s, y jamás pasa del tope de 3.5s.
+            const MIN_LOADER_MS = 1000;
+            const MAX_LOADER_MS = 3500;
 
             const readyPromise = new Promise((resolve) => {
                 if (video.readyState >= 3) { resolve(); return; }

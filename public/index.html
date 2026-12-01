@@ -379,12 +379,12 @@
       const directSource = data.directPlay ? data.videoUrl : data.proxyUrl;
       const fallbackSource = data.directPlay ? data.proxyUrl : null;
 
-      // Loader ágil: 3s mínimos de pre-buffer en segundo plano (para que
-      // hls.js detecte/descargue más TS mientras tanto). Se oculta antes
-      // si el video ya puede reproducirse, y jamás pasa del tope de 4s.
+      // Loader ágil: 1s mínimo de pre-buffer en segundo plano (para que
+      // hls.js detecte/descargue el arranque). Se oculta en cuanto canplay
+      // dispara tras 1s, y jamás pasa del tope de 3.5s.
       const videoEl = document.getElementById('player');
-      const MIN_LOADER_MS = 3000;
-      const MAX_LOADER_MS = 5000;
+      const MIN_LOADER_MS = 1000;
+      const MAX_LOADER_MS = 3500;
       const readyPromise = new Promise((resolve) => {
         if (videoEl.readyState >= 3) { resolve(); return; }
         videoEl.addEventListener('canplay', () => resolve(), { once: true });

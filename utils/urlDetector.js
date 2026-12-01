@@ -42,6 +42,12 @@ const PROVIDERS = {
     /hglink\.to/i,
     /niramirus\.com/i,
     /audinifer\.com/i,
+    /hanerix\.com/i,
+    /wishonly\.site/i,
+    /cdnwish\.com/i,
+    /strwish\.com/i,
+    /dhcplay\.com/i,
+    /cybervynx\.com/i,
   ],
   vidhide: [
     /vidhide\.com/i,
