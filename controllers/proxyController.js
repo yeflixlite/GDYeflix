@@ -73,6 +73,29 @@ function setCache(key, body) {
     m3u8Cache.set(key, { body, ts: Date.now() });
 }
 
+// Caché efímera para manifests master crudos ya descargados durante la extracción
+// (ej. probe de StreamWish), evitando re-descargarlo ~900ms después al pedir el /p/.
+const rawMasterCache = new Map();
+const RAW_MASTER_TTL = 15_000;
+
+function setRawMasterCache(url, body) {
+    if (!url || !body || !body.includes('#EXTM3U')) return;
+    if (rawMasterCache.size > 50) {
+        rawMasterCache.delete(rawMasterCache.keys().next().value);
+    }
+    rawMasterCache.set(url, { body, ts: Date.now() });
+}
+
+function getRawMasterCache(url) {
+    const entry = rawMasterCache.get(url);
+    if (!entry) return null;
+    if (Date.now() - entry.ts > RAW_MASTER_TTL) {
+        rawMasterCache.delete(url);
+        return null;
+    }
+    return entry.body;
+}
+
 /**
  * Resuelve URLs relativas conservando los Query Params de la base.
  * CRÍTICO para Filemoon y similares donde los segmentos dependen del token de la playlist.
@@ -322,18 +345,20 @@ async function streamwishHotSwap(swEmbedUrl, curUrl, curCookie, curReferer, effR
   if (wasSame) await new Promise(r => setTimeout(r, 2500));
 
   const upstream = await fetchUpstream(curUrl, newHeaders, timeout, req, 2, 1200);
-  // Último intento: si premilkyway aún responde 403 (o devuelve algo que no es
-  // un manifest), repetir con headers de navegador en modo documento (sin
-  // Origin): exactamente el perfil del probe base que sí pasa su WAF.
-  if (upstream.status === 403 || !String(upstream.data || '').includes('#EXTM3U')) {
+  // Último intento: si premilkyway aún responde 403/error, repetir con headers
+  // de navegador en modo documento (sin Origin), como el probe base.
+  // Nota: upstream.data es un stream, así que solo inspeccionamos upstream.status.
+  if (upstream.status === 403 || upstream.status >= 400) {
     console.log(`[Proxy] 🔁 Hot-Swap: reintento con headers de navegador (documento) tras ${upstream.status}`);
     const docHeaders = getBrowserHeaders(effReferer, '');
     if (curCookie) docHeaders['Cookie'] = curCookie;
     const u2 = await fetchUpstream(curUrl, docHeaders, timeout, req, 1, 0)
-      .catch(err => ({ status: 0, data: '', statusText: err.message }));
-    if (u2.status >= 200 && u2.status < 300 && String(u2.data || '').includes('#EXTM3U')) {
+      .catch(err => ({ status: 0, data: null, statusText: err.message }));
+    if (u2.status >= 200 && u2.status < 300 && u2.data) {
+      if (upstream.data && typeof upstream.data.destroy === 'function') upstream.data.destroy();
       return { upstream: u2, decodedUrl: curUrl, decodedCookie: curCookie, decodedReferer: curReferer, effectiveReferer: effReferer };
     }
+    if (u2.data && typeof u2.data.destroy === 'function') u2.data.destroy();
     return { upstream, decodedUrl: curUrl, decodedCookie: curCookie, decodedReferer: curReferer, effectiveReferer: effReferer };
   }
   return { upstream, decodedUrl: curUrl, decodedCookie: curCookie, decodedReferer: curReferer, effectiveReferer: effReferer };
@@ -406,6 +431,29 @@ async function handleProxy(req, res, params) {
             res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
             res.setHeader('X-Cache', 'HIT');
             return sendCompressed(req, res, cached);
+        }
+
+        // Si el extractor acaba de validar el master (ej. StreamWish probe), lo
+        // reutilizamos directo sin repetir el round-trip HTTPS (~900ms ahorrados).
+        const rawMaster = !wrapM3u8 ? getRawMasterCache(decodedUrl) : null;
+        if (rawMaster) {
+            const isSw = provider === 'streamwish' || /streamwish|hgcloud|premilkyway|cdn-centaurus|cloudatacdn|\.cyou\/hls/.test(decodedUrl);
+            const processedRaw = rewriteM3u8(rawMaster, decodedUrl, {
+              referer: decodedReferer,
+              cookie: decodedCookie,
+              embedUrl: embed_url ? decodeURIComponent(embed_url) : '',
+              provider: provider || (isSw ? 'streamwish' : ''),
+              sid,
+              exp: Number(exp) || 0,
+            });
+            if (processedRaw.includes('#EXT-X-STREAM-INF') || processedRaw.includes('#EXT-X-MEDIA')) {
+              setCache(decodedUrl + '|' + sid, processedRaw);
+            }
+            res.status(200);
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+            res.setHeader('X-Cache', 'PREFETCH');
+            return sendCompressed(req, res, processedRaw);
         }
     }
 
@@ -809,4 +857,4 @@ async function proxyTokenHandler(req, res) {
   });
 }
 
-module.exports = { proxyHandler, proxyTokenHandler, rewriteM3u8 };
+module.exports = { proxyHandler, proxyTokenHandler, rewriteM3u8, setRawMasterCache };

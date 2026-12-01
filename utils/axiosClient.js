@@ -57,8 +57,10 @@ async function fetchWithRetry(url, options = {}, retries = 3) {
       return response;
     } catch (err) {
       lastError = err;
-      // Pequeña pausa antes de reintentar
-      await new Promise(r => setTimeout(r, 1000 * (i + 1)));
+      // Pequeña pausa antes de reintentar (omitir en el último intento para no sumar 1s en vano)
+      if (i < retries - 1) {
+        await new Promise(r => setTimeout(r, 1000 * (i + 1)));
+      }
     }
   }
   throw lastError;

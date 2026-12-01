@@ -79,9 +79,9 @@ async function playHandler(req, res, next) {
         result = await service.extract(decodedUrl);
         method = 'http';
       } catch (err) {
-        // Si el servicio ya usa Puppeteer por dentro y falló, no tiene sentido usar el genérico 
-        if (provider === 'doodstream') {
-            throw new Error(`Fallo en la extracción dedicada: ${err.message}`);
+        // Si el servicio ya usa Puppeteer por dentro o el CDN origen está caído, no desperdiciar 60s en Puppeteer
+        if (provider === 'doodstream' || err.cdnDown) {
+            throw new Error(err.cdnDown ? err.message : `Fallo en la extracción dedicada: ${err.message}`);
         }
 
         console.warn(`[Play] HTTP falló para ${provider}, intentando Puppeteer como fallback...`);
@@ -97,6 +97,12 @@ async function playHandler(req, res, next) {
           throw new Error(`Fallo total. HTTP: ${err.message}. Puppeteer: ${puppErr.message}`);
         }
       }
+    }
+
+    // Si el extractor ya validó el master en su probe (StreamWish), lo guardamos
+    // en memoria unos segundos para evitar un segundo fetch cuando el player pida /p/.
+    if (result.masterBody) {
+      require('./proxyController').setRawMasterCache(result.videoUrl, result.masterBody);
     }
 
     // Enlace de reproducción: los datos del origen (URL del CDN, referer,
