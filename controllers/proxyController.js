@@ -34,6 +34,8 @@ const DIRECT_DOMAINS = [
     // VidHide MIRRORS: cuando el m3u8 usa /stream/ del mirror, los segmentos
     // los sirve el mismo mirror con CORS abierto (no el CDN acek/dramiyos)
     'morencius.com', 'minochinos.com', 'callistanise.com', 'vsharea.com', 'vidhidepro.com', 'vidhide.com',
+    // StreamWish hls4 (/stream/) aloja los segmentos reales (.image) en tiktokcdn.com con ACAO: *
+    'tiktokcdn.com',
     // Otros CDNs sin restricciones conocidas
     'doodstream.com', 'dood.re',
     'filemoon.sx', 'googleusercontent.com', 'cloudfront.net',
@@ -44,7 +46,7 @@ const httpAgent  = new http.Agent({ keepAlive: true, maxSockets: 50 });
 const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 50 });
 
 const AD_BLOCKLIST = [
-    'tiktokcdn.com', 'doubleclick.net', 'adnxs.com', 'advertising.com',
+    'doubleclick.net', 'adnxs.com', 'advertising.com',
     'quantserve.com', 'scorecardresearch.com', 'clisky.xyz', 'trbt.it'
 ];
 
@@ -183,7 +185,7 @@ function rewriteM3u8(content, originalUrl, ctx) {
       if (isAd) return abs; 
 
       // LÓGICA DE AHORRO: ¿Debemos saltarnos el proxy para este segmento?
-      const isSegment = abs.includes('.ts') || abs.includes('.m4s') || abs.includes('.mp4') || abs.includes('/seg-') || abs.includes('.woff2');
+      const isSegment = abs.includes('.ts') || abs.includes('.m4s') || abs.includes('.mp4') || abs.includes('/seg-') || abs.includes('.woff2') || abs.includes('.image');
       const canBeDirect = DIRECT_DOMAINS.some(d => abs.includes(d));
 
       if (isSegment && !PROXY_SEGMENTS && canBeDirect) {
