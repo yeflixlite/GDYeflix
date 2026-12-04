@@ -11,7 +11,13 @@
  *  No toca /proxy, /play, /extract ni /fetch: los segmentos HLS y
  *  Chromecast siguen exactamente igual.
  *
- *  Dominios permitidos por defecto: EMBED_ALLOWED_HOSTS (coma separada).
+ *  El bloqueo ya NO depende de NODE_ENV: se aplica en cualquier host
+ *  público (Vercel y VPS por igual) y solo se salta en localhost o con
+ *  EMBED_GUARD=off. Así la VPS, que arranca con `npm start` y sin esa
+ *  variable, protege igual que Vercel.
+ *
+ *  Dominios permitidos: EMBED_ALLOWED_HOSTS + PROXY_ALLOWED_EMBED_HOSTS
+ *  (ambas coma separadas).
  * ============================================================
  */
 
@@ -33,22 +39,62 @@ function hostFrom(value) {
   }
 }
 
-/** Lista de dominios permitidos (variable de entorno opcional). */
+/** Host de la petición, sin puerto y con soporte de IPv6 entre corchetes. */
+function requestHost(req) {
+  const raw = String(req.get('host') || '').toLowerCase();
+  const v6 = raw.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (v6) return v6[1];
+  return raw.split(':')[0];
+}
+
+/** Hosts extra permitidos como origen del reproductor (coma separada). */
+function extraEmbedHosts() {
+  return String(process.env.PROXY_ALLOWED_EMBED_HOSTS || '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** Lista de dominios permitidos (variables de entorno opcionales). */
 function allowedHosts() {
   const raw = process.env.EMBED_ALLOWED_HOSTS;
-  if (!raw) return DEFAULT_ALLOWED_HOSTS;
-  else {
-    return raw
-      .split(',')
-      .map((h) => h.trim().toLowerCase())
-      .filter(Boolean);
-  }
+  const base = raw
+    ? raw
+        .split(',')
+        .map((h) => h.trim().toLowerCase())
+        .filter(Boolean)
+    : DEFAULT_ALLOWED_HOSTS;
+
+  const extra = extraEmbedHosts().filter((h) => !base.includes(h));
+  return base.concat(extra);
 }
 
 /** ¿El host está en la lista (incluyendo subdominios)? */
 function hostAllowed(host, list) {
   if (!host) return false;
   return list.some((allowed) => host === allowed || host.endsWith('.' + allowed));
+}
+
+/** ¿Es una dirección local de desarrollo? (no se bloquea ahí) */
+function isLoopbackHost(host) {
+  if (!host) return false;
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host.endsWith('.localhost')
+  );
+}
+
+/** frame-ancestors a partir de los dominios permitidos (apex + subdominios). */
+function frameAncestors(list) {
+  const sources = ["'self'"];
+  for (const host of list) {
+    sources.push('https://' + host);
+    if (!host.startsWith('www.')) sources.push('https://*.' + host);
+  }
+  return 'frame-ancestors ' + sources.join(' ');
 }
 
 function forbiddenPage(res) {
@@ -71,21 +117,19 @@ function forbiddenPage(res) {
  * Middleware para GET /v
  */
 function embedGuard(req, res, next) {
-  // En local (npm start / nodemon) no se bloquea nada.
-  if (process.env.NODE_ENV !== 'production') return next();
+  const selfHost = requestHost(req);
+
+  // Escape hatch explícito y desarrollo local (localhost / 127.0.0.1 / ::1).
+  if (process.env.EMBED_GUARD === 'off' || isLoopbackHost(selfHost)) return next();
 
   const refererHost = hostFrom(req.get('referer'));
-  const selfHost = String(req.get('host') || '').split(':')[0].toLowerCase();
   const allowed = allowedHosts();
 
   const fromSite = hostAllowed(refererHost, allowed);
   const fromSelf = !!selfHost && refererHost === selfHost;
 
   if (fromSite || fromSelf) {
-    res.setHeader(
-      'Content-Security-Policy',
-      'frame-ancestors https://yeflix.bond https://www.yeflix.bond https://yeflix.lovestoblog.com'
-    );
+    res.setHeader('Content-Security-Policy', frameAncestors(allowed));
     res.setHeader('Vary', 'Referer');
     return next();
   }

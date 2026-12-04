@@ -35,6 +35,7 @@ Variables de entorno recomendadas:
 | `PROXY_ALLOWED_ORIGINS` | Dominios extra permitidos en CORS (separados por coma), además de `*.yeflix.bond`, `*.lovestoblog.com` y `*.vercel.app`. |
 | `PROXY_ALLOWED_EMBED_HOSTS` | Hosts extra desde los que se permite incrustar el reproductor. |
 | `PROXY_ALLOW_LEGACY=true` | Reactiva la forma antigua `/proxy?url=` (desactivada por defecto). |
+| `EMBED_GUARD=off` | Desactiva el 403 de `/v`. El bloqueo está activo en cualquier host público (Vercel y VPS) y solo se salta en localhost. |
 
 ## 🔗 Cómo compartir videos
 Para compartir un video con tus compañeros, usa el siguiente formato de URL:
