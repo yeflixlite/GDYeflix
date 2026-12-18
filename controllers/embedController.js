@@ -1171,14 +1171,55 @@ async function embedHandler(req, res, next) {
                 });
             } else {
                 const currentHls = hls;
-                let recoveredMedia = false;
+                let lastMediaRecover = 0;
+                let mediaRecoverCount = 0;
+                let netRecoverCount = 0;
+
                 currentHls.on(Hls.Events.ERROR, (_evt, data) => {
                     if (!data.fatal) return;
-                    if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
-                        recoveredMedia = true;
-                        currentHls.recoverMediaError();
+
+                    const alreadyPlaying = video.currentTime > 0 || !video.paused && video.readyState >= 2;
+
+                    if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                        const now = Date.now();
+                        if (mediaRecoverCount < 4 && (now - lastMediaRecover > 3000)) {
+                            lastMediaRecover = now;
+                            mediaRecoverCount++;
+                            if (mediaRecoverCount >= 2) {
+                                currentHls.swapAudioCodec();
+                            }
+                            currentHls.recoverMediaError();
+                            return;
+                        }
+                    }
+
+                    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                        if (netRecoverCount < 4) {
+                            netRecoverCount++;
+                            // Si falló un fragmento puntual (ej. 404 en un segmento intermedio)
+                            // durante la reproducción, saltamos justo al siguiente segmento para
+                            // no detener toda la película ni tapar la pantalla.
+                            if (alreadyPlaying && data.frag && Number.isFinite(data.frag.start) && Number.isFinite(data.frag.duration)) {
+                                const nextPos = data.frag.start + data.frag.duration + 0.1;
+                                setTimeout(() => {
+                                    if (hls === currentHls) currentHls.startLoad(nextPos);
+                                }, 400);
+                            } else {
+                                setTimeout(() => {
+                                    if (hls === currentHls) currentHls.startLoad();
+                                }, 1000);
+                            }
+                            return;
+                        }
+                    }
+
+                    // Nunca tapar con pantalla negra un video que ya está reproduciéndose
+                    // (evita que salga el cartel mientras el audio/video siguen sonando).
+                    if (alreadyPlaying) {
+                        buffering.classList.remove('visible');
                         return;
                     }
+
                     loader.style.display = 'none';
                     buffering.classList.remove('visible');
                     errorView.style.display = 'flex';
