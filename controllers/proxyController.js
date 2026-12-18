@@ -158,6 +158,7 @@ function rewriteM3u8(content, originalUrl, ctx) {
     p: ctx.provider || '',
     s: ctx.sid || '',
     e: ctx.exp || 0,
+    ...(ctx.xvsPlayback ? { x: ctx.xvsPlayback } : {}),
   };
   // Memo: una playlist repite la misma URL en varias líneas; se firma una vez.
   const memo = new Map();
@@ -397,15 +398,50 @@ async function streamwishSegmentSwap(swEmbedUrl, curSegUrl, curCookie, effRefere
   return { upstream, decodedUrl: newSegUrl };
 }
 
+// ── HOT-SWAP DE VIMEUS (403 en s*.vimeos.net) ────────────────
+// XVSPlaybackGuard firma tokens con credential X-XVS-Playback y scope ps.
+// Si caduca o da 403, re-extraemos el embed en fresco y trasplantamos query + host + credential.
+async function vimeusHotSwap(vmEmbedUrl, curUrl, curReferer, req, timeout) {
+  const vmService = require('../services/vimeus');
+  const vmResult = await vmService.extract(vmEmbedUrl, true);
+  if (!vmResult || !vmResult.videoUrl) throw new Error('Vimeus re-extracción sin videoUrl');
+
+  const newMaster = new URL(vmResult.videoUrl);
+  let newUrl = vmResult.videoUrl;
+  try {
+    if (!curUrl.includes('master.m3u8')) {
+      const oldTarget = new URL(curUrl);
+      oldTarget.host   = newMaster.host;
+      oldTarget.search = newMaster.search;
+      newUrl = oldTarget.toString();
+    }
+  } catch {}
+
+  const newReferer = vmResult.referer || curReferer || 'https://vimeos.net/';
+  let newOrigin = '';
+  try { newOrigin = new URL(newReferer).origin; } catch {}
+  const newHeaders = getMediaHeaders(newReferer, newOrigin);
+  if (vmResult.xvsPlayback) newHeaders['X-XVS-Playback'] = vmResult.xvsPlayback;
+
+  const upstream = await fetchUpstream(newUrl, newHeaders, timeout, req, 1, 500);
+  return {
+    upstream,
+    decodedUrl: newUrl,
+    decodedReferer: newReferer,
+    xvsPlayback: vmResult.xvsPlayback || '',
+  };
+}
+
 async function handleProxy(req, res, params) {
   try {
-    const { url, referer = '', cookie = '', forceM3u8 = '0', wrapM3u8 = '', provider = '', embed_url = '', sid = '', exp = 0 } = params;
+    const { url, referer = '', cookie = '', forceM3u8 = '0', wrapM3u8 = '', provider = '', embed_url = '', sid = '', exp = 0, xvsPlayback = '' } = params;
 
     if (!url) return res.status(400).end();
 
     let decodedUrl       = decodeURIComponent(url);
     let decodedReferer   = referer ? decodeURIComponent(referer) : '';
     let decodedCookie    = cookie ? decodeURIComponent(cookie) : '';
+    let activeXvs        = xvsPlayback || '';
     
     // Normalizar alias de CDN de StreamWish que bloquean IPs de servidor
     decodedUrl = normalizeStreamwishCdn(decodedUrl);
@@ -447,6 +483,7 @@ async function handleProxy(req, res, params) {
               provider: provider || (isSw ? 'streamwish' : ''),
               sid,
               exp: Number(exp) || 0,
+              xvsPlayback: activeXvs,
             });
             if (processedRaw.includes('#EXT-X-STREAM-INF') || processedRaw.includes('#EXT-X-MEDIA')) {
               setCache(decodedUrl + '|' + sid, processedRaw);
@@ -467,7 +504,16 @@ let targetOrigin = '';
     // propio dominio; IP de datacenter + Origin artificial dispara su WAF (403).
     // Solo el Referer https://streamwish.to es necesario.
     if (/premilkyway/i.test(decodedUrl)) targetOrigin = '';
+    // Vimeus / Vimeos: XVSPlaybackGuard exige Origin = https://vimeos.net (el del embed)
+    // además de la cabecera X-XVS-Playback.
+    const isVimeus = provider === 'vimeus' || !!activeXvs || /vimeos\.net/i.test(decodedUrl);
+    if (isVimeus && decodedReferer) {
+      try { targetOrigin = new URL(decodedReferer).origin; } catch {}
+    }
     const headers = getMediaHeaders(effectiveReferer, targetOrigin);
+    if (activeXvs) {
+      headers['X-XVS-Playback'] = activeXvs;
+    }
     if (decodedCookie) {
       headers['Cookie'] = decodedCookie;
     }
@@ -609,6 +655,18 @@ let targetOrigin = '';
             } catch (retryErr) {
                 console.error(`[Proxy] ❌ Falló el Hot-Swap de VidHide por 403:`, retryErr.message);
             }
+        } else if (isVimeus && embed_url) {
+            console.log(`[Proxy] ⚠️ Error 403 en Vimeus. Hot-Swap...`);
+            try {
+                const hs = await vimeusHotSwap(decodeURIComponent(embed_url), decodedUrl, decodedReferer, req, timeout);
+                decodedUrl       = hs.decodedUrl;
+                decodedReferer   = hs.decodedReferer;
+                effectiveReferer = hs.decodedReferer;
+                activeXvs        = hs.xvsPlayback || activeXvs;
+                upstream         = hs.upstream;
+            } catch (retryErr) {
+                console.error(`[Proxy] ❌ Falló el Hot-Swap de Vimeus por 403:`, retryErr.message);
+            }
         } else if (detectProvider(effectiveReferer) === 'voe' || detectProvider(decodedUrl) === 'voe') {
             console.log(`[Proxy] ⚠️ Error 403 en VOE para ${isM3u8Request ? 'M3U8' : 'Fragmento TS'}. Iniciando re-extracción en caliente (Hot-Swap)...`);
             try {
@@ -743,6 +801,7 @@ let targetOrigin = '';
         provider: provider || (isStreamwish ? 'streamwish' : ''),
         sid,
         exp: Number(exp) || 0,
+        xvsPlayback: activeXvs,
       });
       break;
     }
@@ -856,6 +915,7 @@ async function proxyTokenHandler(req, res) {
     wrapM3u8: payload.w || '',
     sid: payload.s || '',
     exp: String(payload.e || 0),
+    xvsPlayback: payload.x || '',
   });
 }
 

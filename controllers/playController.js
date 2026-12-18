@@ -27,6 +27,7 @@ function getServiceMap() {
     filemoon    : require('../services/filemoon'),
     voe         : require('../services/voe'),
     nupload     : require('../services/nupload'),
+    vimeus      : require('../services/vimeus'),
   };
   return HTTP_SERVICE_MAP;
 }
@@ -115,11 +116,12 @@ async function playHandler(req, res, next) {
       u : result.videoUrl,
       r : result.referer || '',
       c : result.cookie  || '',
-      b : (provider === 'streamwish' || provider === 'hgcloud' || provider === 'vidhide') ? decodedUrl : '',
+      b : (provider === 'streamwish' || provider === 'hgcloud' || provider === 'vidhide' || provider === 'vimeus') ? decodedUrl : '',
       p : provider,
       f : isHlsTxt ? 1 : 0,
       s : sid,
     };
+    if (result.xvsPlayback) tokenFields.x = result.xvsPlayback;
     // wrapLevel: cuando el servicio indica que el m3u8 es single-level (sin
     // #EXT-X-STREAM-INF) el proxy genera un master sintético con esa calidad.
     if (result.wrapLevel) tokenFields.w = result.wrapLevel;
