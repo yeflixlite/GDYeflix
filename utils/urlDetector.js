@@ -83,6 +83,10 @@ const PROVIDERS = {
   nupload: [
     /nupload\.(me|top|my)/i,
   ],
+  vimeus: [
+    /vimeus\.net/i,
+    /vimeos\.net/i,
+  ],
   earvids: [
     /earvids\.com/i,
   ],
