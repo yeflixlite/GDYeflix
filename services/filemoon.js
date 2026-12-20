@@ -170,6 +170,13 @@ async function extractViaApi(id, origin) {
     const iframeUrl = detailsRes.data.embed_frame_url;
     const iframeOrigin = new URL(iframeUrl).origin;
 
+    const embedHeaders = {
+      'X-Embed-Origin': origin,
+      'X-Embed-Referer': `${origin}/e/${id}`,
+      'X-Embed-Parent': `${origin}/e/${id}`,
+      'x-embed-parent': `${origin}/e/${id}`,
+    };
+
     // 2. Notificar cargado de settings (Esencial para registrar la sesión en el mirror)
     const settingsUrl = `${iframeOrigin}/api/videos/${id}/embed/settings`;
     await axios.get(settingsUrl, {
@@ -180,7 +187,7 @@ async function extractViaApi(id, origin) {
         'Sec-Fetch-Mode': 'cors',
         'Sec-Fetch-Dest': 'empty',
         'Referer': iframeUrl,
-        'x-embed-parent': `${origin}/e/${id}`
+        ...embedHeaders,
       },
       timeout: 10000
     });
@@ -188,39 +195,26 @@ async function extractViaApi(id, origin) {
     // Generar credenciales temporales de sesión
     const viewer_id = crypto.randomBytes(16).toString('hex');
     const device_id = crypto.randomBytes(16).toString('hex');
-    const cookieHeader = `byse_viewer_id=${viewer_id}; byse_device_id=${device_id}`;
+    let cookieHeader = `byse_viewer_id=${viewer_id}; byse_device_id=${device_id}`;
 
-    const commonHeaders = {
+    const mkCommonHeaders = () => ({
       ...getBrowserHeaders('', iframeOrigin),
       'X-Requested-With': 'XMLHttpRequest',
       'Cookie': cookieHeader,
       'Sec-Fetch-Site': 'same-origin',
       'Sec-Fetch-Mode': 'cors',
       'Sec-Fetch-Dest': 'empty',
-      'Referer': iframeUrl
-    };
+      'Referer': iframeUrl,
+      ...embedHeaders,
+    });
 
-    // 3. Iniciar Captcha PoW
-    const powStartUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha`;
-    const powStartRes = await axios.post(powStartUrl, {}, { headers: commonHeaders, timeout: 10000 });
-    const { pow_nonce, pow_difficulty, pow_token } = powStartRes.data;
-
-    // 4. Resolver Captcha PoW
-    const solution = solvePowCustom(pow_nonce, pow_difficulty);
-
-    // 5. Verificar Captcha PoW
-    const powVerifyUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha/verify`;
-    const powVerifyRes = await axios.post(powVerifyUrl, { pow_token, solution }, { headers: commonHeaders, timeout: 10000 });
-    const captchaToken = powVerifyRes.data.token;
-    if (!captchaToken) return null;
-
-    // 6. Obtener el desafío (nonce) para ECDSA
+    // 3. Obtener el desafío (nonce) para ECDSA primero (attest genera el viewer_id/device_id válidos)
     const challengeUrl = `${iframeOrigin}/api/videos/access/challenge`;
-    const chalRes = await axios.post(challengeUrl, {}, { headers: commonHeaders, timeout: 10000 });
+    const chalRes = await axios.post(challengeUrl, {}, { headers: mkCommonHeaders(), timeout: 10000 });
     const challenge = chalRes.data;
     if (!challenge || !challenge.nonce) return null;
 
-    // 7. Resolver desafío: Generar par de claves P-256 y firmar el nonce
+    // 4. Resolver desafío: Generar par de claves P-256 y firmar el nonce
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
     const jwk = publicKey.export({ format: 'jwk' });
     const rawSignature = crypto.sign('SHA256', Buffer.from(challenge.nonce), {
@@ -229,7 +223,7 @@ async function extractViaApi(id, origin) {
     });
     const signatureB64Url = base64UrlEncode(rawSignature);
 
-    // 8. Enviar atestación (firma) para conseguir el token de reproducción
+    // 5. Enviar atestación (firma) para conseguir el token de fingerprint y cookies reales
     const attestUrl = `${iframeOrigin}/api/videos/access/attest`;
     const attestPayload = {
       viewer_id,
@@ -239,7 +233,7 @@ async function extractViaApi(id, origin) {
       signature: signatureB64Url,
       public_key: { crv: "P-256", ext: true, key_ops: ["verify"], kty: "EC", x: jwk.x, y: jwk.y },
       client: {
-        user_agent: commonHeaders['User-Agent'] || "Mozilla/5.0",
+        user_agent: mkCommonHeaders()['User-Agent'] || "Mozilla/5.0",
         architecture: "x86", bitness: "64", platform: "Windows", platform_version: "15.0.0", pixel_ratio: 1, screen_width: 1920, screen_height: 1080, hardware_concurrency: 8, device_memory: 8,
         canvas_hash: "jeimkzmqcKQaVx7N8UkpJIA25ytN5ewaNVwRb6ZHE20", audio_hash: "RyBmlOc4cA7XhqmvkyO40eo8sOa5q-CFlrTnf70qADY"
       },
@@ -247,23 +241,36 @@ async function extractViaApi(id, origin) {
       attributes: { entropy: "high" }
     };
 
-    const attRes = await axios.post(attestUrl, attestPayload, { headers: commonHeaders, timeout: 10000 });
+    const attRes = await axios.post(attestUrl, attestPayload, { headers: mkCommonHeaders(), timeout: 10000 });
     if (!attRes.data || !attRes.data.token) return null;
+
+    const fingerprint = {
+      token: attRes.data.token,
+      viewer_id: attRes.data.viewer_id || viewer_id,
+      device_id: attRes.data.device_id || device_id,
+      confidence: attRes.data.confidence
+    };
+    cookieHeader = `byse_viewer_id=${fingerprint.viewer_id}; byse_device_id=${fingerprint.device_id}`;
+
+    // 6. Iniciar Captcha PoW pasando fingerprint (ligado al viewer_id real)
+    const powStartUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha`;
+    const powStartRes = await axios.post(powStartUrl, { fingerprint }, { headers: mkCommonHeaders(), timeout: 10000 });
+    const { pow_nonce, pow_difficulty, pow_token } = powStartRes.data;
+
+    // 7. Resolver Captcha PoW
+    const solution = solvePowCustom(pow_nonce, pow_difficulty);
+
+    // 8. Verificar Captcha PoW con fingerprint
+    const powVerifyUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha/verify`;
+    const powVerifyRes = await axios.post(powVerifyUrl, { pow_token, solution, fingerprint }, { headers: mkCommonHeaders(), timeout: 10000 });
+    const captchaToken = powVerifyRes.data.token;
+    if (!captchaToken) return null;
 
     // 9. Solicitar y decodificar el playback final
     const playbackUrl = `${iframeOrigin}/api/videos/${id}/embed/playback`;
-    const pbPayload = {
-      fingerprint: {
-        token: attRes.data.token,
-        viewer_id,
-        device_id,
-        confidence: attRes.data.confidence
-      }
-    };
-    
+    const pbPayload = { fingerprint };
     const pbHeaders = {
-      ...commonHeaders,
-      'x-embed-parent': `${origin}/e/${id}`,
+      ...mkCommonHeaders(),
       'X-Captcha-Token': captchaToken
     };
 

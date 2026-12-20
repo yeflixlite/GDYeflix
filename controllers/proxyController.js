@@ -28,9 +28,9 @@ const DIRECT_DOMAINS = [
     // el CDN ya no envía Access-Control-Allow-Origin desde el navegador y los
     // tokens quedan ligados a la IP del servidor (403/CORS en directo). El
     // tráfico VOE DEBE pasar por el proxy (hot-swap incluido).
-    // Filemoon CDN: *.r66nv9ed.com responde ACAO: * en master/variante/segmentos
+    // Filemoon CDN: *.r66nv9ed.com y *.owphbf24.com responden ACAO: * en master/variante/segmentos
     // sin cifrado EXT-X-KEY → se puede saltar el proxy.
-    'r66nv9ed.com',
+    'r66nv9ed.com', 'owphbf24.com',
     // VidHide MIRRORS: cuando el m3u8 usa /stream/ del mirror, los segmentos
     // los sirve el mismo mirror con CORS abierto (no el CDN acek/dramiyos)
     'morencius.com', 'minochinos.com', 'callistanise.com', 'vsharea.com', 'vidhidepro.com', 'vidhide.com',
