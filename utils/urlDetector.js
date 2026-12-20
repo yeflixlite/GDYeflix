@@ -71,6 +71,7 @@ const PROVIDERS = {
     /bysejikuar\.com/i,
     /bysesukior\.com/i,
     /bysekoze\.com/i,
+    /bysedikamoum\.com/i,
     /byse\.(sx|com|to)/i,
     /398fitus\.com/i,
   ],
