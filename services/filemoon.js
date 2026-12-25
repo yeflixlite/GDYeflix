@@ -13,9 +13,9 @@ const crypto               = require('crypto');
 const { fetchWithRetry }   = require('../utils/axiosClient');
 const { getBrowserHeaders } = require('../utils/browserHeaders');
 
-// ============================================================
-// Funciones para resolver el nuevo Captcha PoW de Filemoon
-// ============================================================
+// Captured browser client fingerprint (required to pass automated-access check)
+const CLIENT_FINGERPRINT = {"user_agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36","architecture":"","bitness":"","platform":"","platform_version":"","model":"","ua_full_version":"","brand_full_versions":[],"pixel_ratio":1,"screen_width":800,"screen_height":600,"color_depth":24,"languages":["es-419","es","es-ES","en","en-GB","en-US"],"timezone":"America/Guatemala","hardware_concurrency":8,"device_memory":8,"touch_points":0,"webgl_vendor":"Google Inc. (Intel)","webgl_renderer":"ANGLE (Intel, Intel(R) UHD Graphics (0x000046B3) Direct3D11 vs_5_0 ps_5_0, D3D11)","canvas_hash":"t2Dy42RtmGQ2TAYnlYwVZz95_TXGDVkrWYw52LpTNeY","audio_hash":"MJveI3vpd34iGuvYDlAu2IULlxJjuY7ADfx6jWxQzGE","webgl_params_hash":"BIoy8SYxo8-2WtAM5ui9D8sDkpzLPvGjVdblDUiGQ-c","fonts_hash":"lzj1zU5ludILXlVNHZmPLuS8xUBJ3BKnjO_osOEDH98","codecs_hash":"qJye5DfMLC0co_nw835Vyx_VcUOEnA01Coov9OtwHZs","media_devices":"ai1ao1vi1","pointer_type":"fine,hover","extra":{"vendor":"Google Inc.","appVersion":"5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"},"environment":{"wd":"true","gl":0,"pt":0,"pf":"Win32","ow":780,"oh":580,"av":true,"sc":true,"wk":{"ua":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36","pf":"Win32"}}};
+
 function re(t, e) { return (t << e | t >>> (32 - e)) >>> 0; }
 function ht(t, e) { return Math.imul(t, e) >>> 0; }
 function ye(t) {
@@ -66,33 +66,24 @@ function solvePowCustom(nonce, difficulty) {
   }
 }
 
-/**
- * Normaliza la URL al formato /e/<id>
- */
 function normalizeUrl(url) {
   const u = new URL(url);
   const match = u.pathname.match(/\/e\/([a-zA-Z0-9]+)/);
   if (!match) throw new Error('ID de Filemoon no encontrado en la URL.');
-  return { 
+  return {
     embedUrl: `${u.origin}/e/${match[1]}`,
     id: match[1],
     origin: u.origin,
-    hostname: u.hostname 
+    hostname: u.hostname
   };
 }
 
-/**
- * Helper para decodificar Base64 URL-safe a Buffer
- */
 function base64UrlToBuffer(b64url) {
   let b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
   while (b64.length % 4) b64 += '=';
   return Buffer.from(b64, 'base64');
 }
 
-/**
- * Helper to filter key parts based on version
- */
 function filterKeyParts(version, key_parts) {
   if (!version || !Array.isArray(key_parts)) return key_parts || [];
   const v = String(version);
@@ -107,9 +98,6 @@ function filterKeyParts(version, key_parts) {
   return [key_parts[i - 1], key_parts[s - 1]].filter(k => typeof k === 'string' && k.length > 0);
 }
 
-/**
- * Desencripta el payload AES-256-GCM de Filemoon
- */
 function decryptPlayback(data) {
   try {
     const { iv, payload, key_parts, version } = data;
@@ -137,16 +125,25 @@ function decryptPlayback(data) {
   }
 }
 
-/**
- * Helper to encode buffer to Base64URL
- */
 function base64UrlEncode(buffer) {
   return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-/**
- * Estrategia Nueva: Intenta obtener el enlace vía API /playback resolviendo el reto ECDSA (P-256)
- */
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+function commonHeaders(iframe, extra = {}) {
+  return {
+    'User-Agent': UA,
+    'Referer': iframe,
+    'Accept': '*/*',
+    'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
+    'Sec-Fetch-Site': 'same-origin',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Dest': 'empty',
+    ...extra,
+  };
+}
+
 async function extractViaApi(id, origin) {
   console.log(`[Filemoon] Resolviendo reto de firmas ECDSA para API Playback: ${id}`);
 
@@ -155,12 +152,9 @@ async function extractViaApi(id, origin) {
     const detailsUrl = `${origin}/api/videos/${id}/embed/details`;
     const detailsRes = await axios.get(detailsUrl, {
       headers: {
-        ...getBrowserHeaders(`${origin}/e/${id}`, origin),
         'X-Requested-With': 'XMLHttpRequest',
-        'Sec-Fetch-Site': 'same-origin',
-        'Sec-Fetch-Mode': 'cors',
-        'Sec-Fetch-Dest': 'empty',
-        'Referer': `${origin}/e/${id}`
+        'Referer': `${origin}/e/${id}`,
+        'User-Agent': 'Mozilla/5.0',
       },
       timeout: 10000
     });
@@ -170,51 +164,25 @@ async function extractViaApi(id, origin) {
     const iframeUrl = detailsRes.data.embed_frame_url;
     const iframeOrigin = new URL(iframeUrl).origin;
 
-    const embedHeaders = {
-      'X-Embed-Origin': origin,
-      'X-Embed-Referer': `${origin}/e/${id}`,
-      'X-Embed-Parent': `${origin}/e/${id}`,
-      'x-embed-parent': `${origin}/e/${id}`,
-    };
+    const embedParent = `${origin}/e/${id}`;
 
-    // 2. Notificar cargado de settings (Esencial para registrar la sesión en el mirror)
+    // 2. Notificar cargado de settings
     const settingsUrl = `${iframeOrigin}/api/videos/${id}/embed/settings`;
     await axios.get(settingsUrl, {
-      headers: {
-        ...getBrowserHeaders('', iframeOrigin),
-        'X-Requested-With': 'XMLHttpRequest',
-        'Sec-Fetch-Site': 'same-origin',
-        'Sec-Fetch-Mode': 'cors',
-        'Sec-Fetch-Dest': 'empty',
-        'Referer': iframeUrl,
-        ...embedHeaders,
-      },
+      headers: commonHeaders(iframeUrl, { 'X-Requested-With': 'XMLHttpRequest', 'X-Embed-Parent': `${origin}/e/${id}` }),
       timeout: 10000
     });
 
-    // Generar credenciales temporales de sesión
-    const viewer_id = crypto.randomBytes(16).toString('hex');
-    const device_id = crypto.randomBytes(16).toString('hex');
-    let cookieHeader = `byse_viewer_id=${viewer_id}; byse_device_id=${device_id}`;
-
-    const mkCommonHeaders = () => ({
-      ...getBrowserHeaders('', iframeOrigin),
-      'X-Requested-With': 'XMLHttpRequest',
-      'Cookie': cookieHeader,
-      'Sec-Fetch-Site': 'same-origin',
-      'Sec-Fetch-Mode': 'cors',
-      'Sec-Fetch-Dest': 'empty',
-      'Referer': iframeUrl,
-      ...embedHeaders,
-    });
-
-    // 3. Obtener el desafío (nonce) para ECDSA primero (attest genera el viewer_id/device_id válidos)
+    // 3. Challenge
     const challengeUrl = `${iframeOrigin}/api/videos/access/challenge`;
-    const chalRes = await axios.post(challengeUrl, {}, { headers: mkCommonHeaders(), timeout: 10000 });
+    const chalRes = await axios.post(challengeUrl, {}, {
+      headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json' }),
+      timeout: 10000
+    });
     const challenge = chalRes.data;
     if (!challenge || !challenge.nonce) return null;
 
-    // 4. Resolver desafío: Generar par de claves P-256 y firmar el nonce
+    // 4. Attest
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
     const jwk = publicKey.export({ format: 'jwk' });
     const rawSignature = crypto.sign('SHA256', Buffer.from(challenge.nonce), {
@@ -223,58 +191,60 @@ async function extractViaApi(id, origin) {
     });
     const signatureB64Url = base64UrlEncode(rawSignature);
 
-    // 5. Enviar atestación (firma) para conseguir el token de fingerprint y cookies reales
-    const attestUrl = `${iframeOrigin}/api/videos/access/attest`;
+    const clientObj = JSON.parse(JSON.stringify(CLIENT_FINGERPRINT));
+    clientObj.user_agent = UA;
+
     const attestPayload = {
-      viewer_id,
-      device_id,
+      viewer_id: '',
+      device_id: '',
       challenge_id: challenge.challenge_id,
       nonce: challenge.nonce,
       signature: signatureB64Url,
-      public_key: { crv: "P-256", ext: true, key_ops: ["verify"], kty: "EC", x: jwk.x, y: jwk.y },
-      client: {
-        user_agent: mkCommonHeaders()['User-Agent'] || "Mozilla/5.0",
-        architecture: "x86", bitness: "64", platform: "Windows", platform_version: "15.0.0", pixel_ratio: 1, screen_width: 1920, screen_height: 1080, hardware_concurrency: 8, device_memory: 8,
-        canvas_hash: "jeimkzmqcKQaVx7N8UkpJIA25ytN5ewaNVwRb6ZHE20", audio_hash: "RyBmlOc4cA7XhqmvkyO40eo8sOa5q-CFlrTnf70qADY"
-      },
+      public_key: { crv: 'P-256', ext: true, key_ops: ['verify'], kty: 'EC', x: jwk.x, y: jwk.y },
+      client: clientObj,
       storage: {},
-      attributes: { entropy: "high" }
+      attributes: { entropy: 'medium' }
     };
 
-    const attRes = await axios.post(attestUrl, attestPayload, { headers: mkCommonHeaders(), timeout: 10000 });
+    const attestUrl = `${iframeOrigin}/api/videos/access/attest`;
+    const attRes = await axios.post(attestUrl, attestPayload, {
+      headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json' }),
+      timeout: 10000
+    });
     if (!attRes.data || !attRes.data.token) return null;
 
     const fingerprint = {
       token: attRes.data.token,
-      viewer_id: attRes.data.viewer_id || viewer_id,
-      device_id: attRes.data.device_id || device_id,
+      viewer_id: attRes.data.viewer_id,
+      device_id: attRes.data.device_id,
       confidence: attRes.data.confidence
     };
-    cookieHeader = `byse_viewer_id=${fingerprint.viewer_id}; byse_device_id=${fingerprint.device_id}`;
 
-    // 6. Iniciar Captcha PoW pasando fingerprint (ligado al viewer_id real)
+    // 5. Captcha PoW
     const powStartUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha`;
-    const powStartRes = await axios.post(powStartUrl, { fingerprint }, { headers: mkCommonHeaders(), timeout: 10000 });
+    const powStartRes = await axios.post(powStartUrl, { fingerprint }, {
+      headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent }),
+      timeout: 10000
+    });
     const { pow_nonce, pow_difficulty, pow_token } = powStartRes.data;
 
-    // 7. Resolver Captcha PoW
     const solution = solvePowCustom(pow_nonce, pow_difficulty);
 
-    // 8. Verificar Captcha PoW con fingerprint
+    // 6. Verify captcha
     const powVerifyUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha/verify`;
-    const powVerifyRes = await axios.post(powVerifyUrl, { pow_token, solution, fingerprint }, { headers: mkCommonHeaders(), timeout: 10000 });
+    const powVerifyRes = await axios.post(powVerifyUrl, { pow_token, solution, fingerprint }, {
+      headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent }),
+      timeout: 10000
+    });
     const captchaToken = powVerifyRes.data.token;
     if (!captchaToken) return null;
 
-    // 9. Solicitar y decodificar el playback final
+    // 7. Playback
     const playbackUrl = `${iframeOrigin}/api/videos/${id}/embed/playback`;
-    const pbPayload = { fingerprint };
-    const pbHeaders = {
-      ...mkCommonHeaders(),
-      'X-Captcha-Token': captchaToken
-    };
-
-    const pbRes = await axios.post(playbackUrl, pbPayload, { headers: pbHeaders, timeout: 10000 });
+    const pbRes = await axios.post(playbackUrl, { fingerprint }, {
+      headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent, 'X-Captcha-Token': captchaToken }),
+      timeout: 10000
+    });
     if (pbRes.data && pbRes.data.playback) {
       const decrypted = decryptPlayback(pbRes.data.playback);
       if (decrypted && decrypted.sources && decrypted.sources.length > 0) {
@@ -285,16 +255,14 @@ async function extractViaApi(id, origin) {
     }
   } catch (err) {
     console.warn(`[Filemoon] Fallo en API Playback: ${err.message}`);
+    if (err.response) console.warn('[Filemoon] status', err.response.status, (typeof err.response.data === 'string' ? err.response.data.slice(0,200) : JSON.stringify(err.response.data).slice(0,200)));
   }
   return null;
 }
 
-/**
- * Estrategia Antigua: Scrapea el HTML buscando file: "..."
- */
 async function extractViaHtml(embedUrl, origin) {
   console.log(`[Filemoon] Intentando Scraping HTML: ${embedUrl}`);
-  
+
   const pageRes = await fetchWithRetry(embedUrl, {
     referer: 'https://www.google.com/',
     origin,
@@ -303,7 +271,6 @@ async function extractViaHtml(embedUrl, origin) {
 
   const html = pageRes.data;
 
-  // Busca .m3u8
   let match = html.match(/file\s*:\s*["'](https?:\/\/[^"']+\.m3u8[^"']*)/i);
   if (!match) match = html.match(/["'](https?:\/\/[^"']+\.m3u8[^"']*)/i);
 
@@ -312,7 +279,6 @@ async function extractViaHtml(embedUrl, origin) {
     return { videoUrl: match[1], type: 'm3u8' };
   }
 
-  // Fallback mp4
   match = html.match(/file\s*:\s*["'](https?:\/\/[^"']+\.mp4[^"']*)/i);
   if (match) {
     console.log(`[Filemoon] ✔ mp4 encontrado vía HTML`);
@@ -322,17 +288,12 @@ async function extractViaHtml(embedUrl, origin) {
   return null;
 }
 
-/**
- * Extractor Principal
- */
 async function extract(url) {
   const { embedUrl, id, origin } = normalizeUrl(url);
 
-  // 1. Intenta la nueva API (Más común en mirrors modernos como bysejikuar)
   const apiResult = await extractViaApi(id, origin);
   if (apiResult) return { ...apiResult, referer: origin };
 
-  // 2. Fallback al scraping tradicional
   const htmlResult = await extractViaHtml(embedUrl, origin);
   if (htmlResult) return { ...htmlResult, referer: origin };
 
