@@ -190,6 +190,38 @@ function parsePackerLinks(js) {
 }
 
 /**
+ * Detecta si una playlist HLS de hls4 es solo anuncios (tiktokcdn ad-site).
+ * En StreamWish, hls4 puede devolver un master válido cuya variante contiene
+ * únicamente segmentos publicitarios cuando el video ya no está disponible.
+ */
+function isAdSegment(line) {
+  return /ad-site|tiktokcdn\.com\/ad-/i.test(line);
+}
+
+async function isAdOnlyHls4(h4, body4, opts) {
+  const media = (body) => body.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  let body = body4;
+  if (body.includes('#EXT-X-STREAM-INF')) {
+    const variant = media(body)[0];
+    if (!variant) return false;
+    const variantUrl = new URL(variant, h4).toString();
+    const probe = await fetchWithRetry(variantUrl, {
+      referer: opts.referer,
+      origin: opts.origin,
+      cookie: opts.cookie,
+      timeout: 3500,
+      httpsAgent,
+      httpAgent,
+    }, 1);
+    body = String(probe.data || '');
+    if (!body.includes('#EXTM3U')) return true;
+    if (body.includes('#EXT-X-STREAM-INF')) return false;
+  }
+  const lines = media(body);
+  return lines.length > 0 && lines.every(isAdSegment);
+}
+
+/**
  * Intenta decodificar strings base64 anidados en el JS
  * (patrón común en páginas que ofuscan con eval(atob(...)))
  */
@@ -414,10 +446,20 @@ async function extract(url, forceFresh = false) {
         }, 1);
         const body4 = String(probe4.data || '');
         if (body4.includes('#EXTM3U')) {
-          console.log(`[StreamWish/${hostToLog}] ✅ Estrategia 0b (links.hls4 espejo validado) → ${h4.substring(0, 80)}`);
-          const result = { videoUrl: h4, type: 'm3u8', referer: mirrorReferer, cookie: cookies || '', masterBody: body4 };
-          extractionCache.set(cacheKey, { timestamp: Date.now(), result });
-          return result;
+          // Verificar que la playlist no sea solo anuncios (tiktokcdn ad-site).
+          const adOnly = await isAdOnlyHls4(h4, body4, {
+            referer: mirrorReferer,
+            origin: `https://${hostToLog}`,
+            cookie: cookies || '',
+          });
+          if (adOnly) {
+            console.log(`[StreamWish/${hostToLog}] ⏭️ hls4 entrega solo anuncios (video no disponible).`);
+          } else {
+            console.log(`[StreamWish/${hostToLog}] ✅ Estrategia 0b (links.hls4 espejo validado) → ${h4.substring(0, 80)}`);
+            const result = { videoUrl: h4, type: 'm3u8', referer: mirrorReferer, cookie: cookies || '', masterBody: body4 };
+            extractionCache.set(cacheKey, { timestamp: Date.now(), result });
+            return result;
+          }
         } else {
           console.log(`[StreamWish/${hostToLog}] ⏭️ hls4 respondió sin #EXTM3U (posible variante anuncios).`);
         }

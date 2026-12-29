@@ -47,7 +47,8 @@ const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 50 });
 
 const AD_BLOCKLIST = [
     'doubleclick.net', 'adnxs.com', 'advertising.com',
-    'quantserve.com', 'scorecardresearch.com', 'clisky.xyz', 'trbt.it'
+    'quantserve.com', 'scorecardresearch.com', 'clisky.xyz', 'trbt.it',
+    'tiktokcdn.com/ad-site'
 ];
 
 // ── MEJORA 2: Cache en memoria para M3U8 maestros ────────────
@@ -320,6 +321,83 @@ async function vidhideHotSwap(vhEmbedUrl, curUrl, curReferer, req, timeout) {
   return { upstream, decodedUrl: newUrl, decodedReferer: newReferer };
 }
 
+// ── HOT-SWAP DE VIDARA (token ligado a IP en el CDN) ───────────────
+// El master de Vidara incluye la IP del servidor que llamó a /api/stream.
+// Si el proxy (Vercel) rota de IP o el token caduca, el CDN responde 403.
+// Re-extraemos y buscamos el mismo segmento en la lista fresca.
+async function fetchPlaylistText(url, referer, timeout) {
+  const res = await axios.get(url, {
+    headers: getMediaHeaders(referer, ''),
+    timeout,
+    validateStatus: () => true,
+    maxRedirects: 5,
+    responseType: 'text',
+    httpsAgent,
+    httpAgent,
+  });
+  return { status: res.status, body: typeof res.data === 'string' ? res.data : String(res.data || '') };
+}
+
+async function findFreshVidaraSegment(masterUrl, oldSegUrl, referer, timeout) {
+  let oldBase = '';
+  try { oldBase = new URL(oldSegUrl).pathname.split('/').pop(); } catch {}
+  if (!oldBase) return '';
+  const first = await fetchPlaylistText(masterUrl, referer, timeout);
+  if (!first.body.includes('#EXTM3U')) return '';
+  let playlistUrl = masterUrl;
+  let body = first.body;
+  if (body.includes('#EXT-X-STREAM-INF')) {
+    const lines = body.split(/\r?\n/);
+    const idx = lines.findIndex((l) => l.trim().startsWith('#EXT-X-STREAM-INF'));
+    if (idx < 0) return '';
+    const variant = lines.slice(idx + 1).map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
+    if (!variant) return '';
+    playlistUrl = resolveUrl(variant, masterUrl);
+    const second = await fetchPlaylistText(playlistUrl, referer, timeout);
+    if (!second.body.includes('#EXTM3U')) return '';
+    body = second.body;
+  }
+  for (const line of body.split(/\r?\n/).map((l) => l.trim())) {
+    if (!line || line.startsWith('#')) continue;
+    try {
+      const abs = resolveUrl(line, playlistUrl);
+      if (new URL(abs).pathname.split('/').pop() === oldBase) return abs;
+    } catch {}
+  }
+  return '';
+}
+
+async function vidaraHotSwap(vEmbedUrl, curUrl, curReferer, req, timeout) {
+  const vdService = require('../services/vidara');
+  const result = await vdService.extract(vEmbedUrl, true);
+  if (!result || !result.videoUrl) throw new Error('Vidara re-extracción sin videoUrl');
+
+  const freshReferer = result.referer || curReferer || 'https://vidara.to/';
+  const isManifest = /\.m3u8(\?|$)/i.test(curUrl);
+  let newUrl = result.videoUrl;
+  if (!isManifest) {
+    const found = await findFreshVidaraSegment(result.videoUrl, curUrl, freshReferer, timeout).catch(() => '');
+    if (found) {
+      newUrl = found;
+    } else {
+      try {
+        const oldSeg = new URL(curUrl);
+        const newMaster = new URL(result.videoUrl);
+        oldSeg.host = newMaster.host;
+        oldSeg.search = newMaster.search;
+        newUrl = oldSeg.toString();
+      } catch {}
+    }
+  }
+
+  let newOrigin = '';
+  try { newOrigin = new URL(newUrl).origin; } catch {}
+  const newHeaders = getMediaHeaders(freshReferer, newOrigin);
+  const upstream = await fetchUpstream(newUrl, newHeaders, timeout, req, 1, 400);
+  console.log(`[Proxy] ✅ Vidara hot-swap exitoso (${isManifest ? 'manifest' : 'segmento'}).`);
+  return { upstream, decodedUrl: newUrl, decodedReferer: freshReferer };
+}
+
 // Hot-Swap de StreamWish: re-extrae el embed (FORZANDO página fresca para
 // saltarse la caché) y devuelve un fetch nuevo con la URL/cookie/referer nuevos.
 // Se usa cuando un manifest cae (ECONNABORTED/404) o cuando llega un playlist
@@ -542,6 +620,11 @@ let targetOrigin = '';
       provider === 'vidhide' ||
       /acek-cdn\.com|dramiyos-cdn\.com|morencius\.com\/stream|minochinos\.com\/stream|callistanise\.com\/stream/.test(decodedUrl);
 
+    // Vidara: el token HLS incluye la IP del servidor de extracción.
+    const isVidara =
+      provider === 'vidara' ||
+      /vidara\.(to|cc)|vidaraa\./i.test(decodedReferer);
+
     // ── MEJORA 3: Timeout diferenciado ───────────────────────
     // M3U8/playlists son archivos pequeños → fallar rápido
     // Segmentos de video pueden ser pesados → más tiempo para conexiones lentas
@@ -606,6 +689,20 @@ let targetOrigin = '';
           console.error(`[Proxy] ❌ Falló el Hot-Swap de VidHide:`, retryErr.message);
           throw retryErr;
         }
+      } else if (isVidara && embed_url) {
+        const vdErr = upstreamErr.code || upstreamErr.message;
+        console.log(`[Proxy] ⚠️ Fallo de Vidara (${vdErr}). Hot-Swap...`);
+        try {
+          const vdEmbedUrl = decodeURIComponent(embed_url);
+          const hs = await vidaraHotSwap(vdEmbedUrl, decodedUrl, decodedReferer, req, timeout);
+          decodedUrl       = hs.decodedUrl;
+          decodedReferer   = hs.decodedReferer;
+          effectiveReferer = hs.decodedReferer;
+          upstream         = hs.upstream;
+        } catch (retryErr) {
+          console.error(`[Proxy] ❌ Falló el Hot-Swap de Vidara:`, retryErr.message);
+          throw retryErr;
+        }
       } else {
         throw upstreamErr;
       }
@@ -654,6 +751,18 @@ let targetOrigin = '';
                 upstream        = hs.upstream;
             } catch (retryErr) {
                 console.error(`[Proxy] ❌ Falló el Hot-Swap de VidHide por 403:`, retryErr.message);
+            }
+        } else if (isVidara && embed_url) {
+            console.log(`[Proxy] ⚠️ Error 403 en Vidara. Hot-Swap...`);
+            try {
+                const vdEmbedUrl = decodeURIComponent(embed_url);
+                const hs = await vidaraHotSwap(vdEmbedUrl, decodedUrl, decodedReferer, req, timeout);
+                decodedUrl       = hs.decodedUrl;
+                decodedReferer   = hs.decodedReferer;
+                effectiveReferer = hs.decodedReferer;
+                upstream         = hs.upstream;
+            } catch (retryErr) {
+                console.error(`[Proxy] ❌ Falló el Hot-Swap de Vidara por 403:`, retryErr.message);
             }
         } else if (isVimeus && embed_url) {
             console.log(`[Proxy] ⚠️ Error 403 en Vimeus. Hot-Swap...`);

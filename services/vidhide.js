@@ -1,13 +1,15 @@
 /**
  * ============================================================
  *  services/vidhide.js
- *  Extrae el enlace HLS (m3u8 / .txt) de VidHide y sus clones
- *  como morencius.com, minochinos.com, callistanise.com, etc.
+ *  Extrae el enlace HLS de VidHide (espejos clásicos) y de
+ *  VidHigh (vidhigh-player.com, vidhigh-embed.com,
+ *  vidhigh-stream.com), el reproductor nuevo de VidHide.
  * ============================================================
  */
 
 'use strict';
 
+const crypto             = require('crypto');
 const cheerio            = require('cheerio');
 const { fetchWithRetry } = require('../utils/axiosClient');
 const https = require('https');
@@ -19,44 +21,200 @@ const httpAgent = new http.Agent({ keepAlive: true });
 
 // Caché en memoria para evitar volver a extraer URLs resolubles
 const extractionCache = new Map();
-// TTL de caché: 15 minutos (los tokens de acek-cdn.com caducan con el tiempo
+// TTL de caché: 15 minutos (los tokens de los CDN caducan con el tiempo
 // y los tokens ligados a IP del servidor se invalidan si la IP rota en Vercel)
 const CACHE_TTL = 1000 * 60 * 15;
 
-function normalizeUrl(rawUrl) {
-    const u = new URL(rawUrl);
-    
-    // Buscar el ID del video en rutas comunes: /v/ID, /e/ID, /embed/ID
-    const match = u.pathname.match(/\/(?:v|e|embed)\/([a-zA-Z0-9]+)/);
-    if (match) {
-        // VidHide IDs son alfanuméricos de longitud fija (12 chars típicamente).
-        // Algunos links externos añaden caracteres extra al final del ID
-        // (ej. tracking: 'x6q15kidj4q5y' → real: 'x6q15kidj4q5').
-        // Probamos el ID completo primero; si tiene >13 chars y termina en letra
-        // que no es parte del patrón hex/base62 estándar lo truncamos a 12.
-        // La longitud real de los IDs de VidHide es 12 caracteres.
-        let id = match[1];
-        if (id.length > 12) id = id.substring(0, 12);
-        return `${u.origin}/v/${id}${u.search}`;
-    }
-    
-    // Fallback: Si no hay ruta conocida, asumimos que el último segmento es el ID
-    const segments = u.pathname.split('/').filter(Boolean);
-    if (segments.length) {
-        let id = segments.pop();
-        if (id.length > 12) id = id.substring(0, 12);
-        return `${u.origin}/v/${id}${u.search}`;
-    }
+const VIDHIGH_HOSTS = [
+    'vidhigh-player.com',
+    'vidhigh-embed.com',
+    'vidhigh-stream.com',
+];
 
-    return rawUrl;
+function isVidHighUrl(rawUrl) {
+    try {
+        const h = new URL(rawUrl).hostname.toLowerCase();
+        return /vidhigh-(?:player|embed|stream)\./i.test(h) || VIDHIGH_HOSTS.includes(h);
+    } catch {
+        return /vidhigh-(?:player|embed|stream)\./i.test(String(rawUrl || ''));
+    }
+}
+
+// ── VidHigh: clave/IV derivados del día UTC y del hostname ───────────────
+function vhKeyHex() {
+    // Codepoints de 𝕊𝔼𝕮𝚁𝔼𝚃𝓚𝓔𝓨𝟙𝟚𝟛 en hex + día UTC en hex, recortado a 32 hex.
+    const cps = [0x1d54a, 0x1d53c, 0x1d56e, 0x1d681, 0x1d53c, 0x1d683, 0x1d4da, 0x1d4d4, 0x1d4e8, 0x1d7d9, 0x1d7da, 0x1d7db];
+    let s = '';
+    for (const cp of cps) s += cp.toString(16);
+    s = (s + Math.floor(Date.now() / 86400000).toString(16)).slice(0, 32);
+    return s.padEnd(32, '0');
+}
+
+function vhIvHex(host) {
+    // Codepoints de 🔐🗝️🔑🚪🛡️⚡ en hex + hex(hostname), recortado/rellenado a 32 hex.
+    const cps = [0x1f510, 0x1f5dd, 0x1f511, 0x1f6aa, 0x1f6e1, 0x26a1];
+    let s = '';
+    for (const cp of cps) s += cp.toString(16);
+    const h = String(host || '').toLowerCase();
+    for (let i = 0; i < h.length; i++) s += h.charCodeAt(i).toString(16).padStart(2, '0');
+    return s.length > 32 ? s.slice(0, 32) : s.padEnd(32, '0');
+}
+
+function vhEncrypt(slug, host) {
+    const cipher = crypto.createCipheriv(
+        'aes-128-cbc',
+        Buffer.from(vhKeyHex(), 'hex'),
+        Buffer.from(vhIvHex(host), 'hex')
+    );
+    return Buffer.concat([cipher.update(String(slug), 'utf8'), cipher.final()]).toString('hex');
+}
+
+function vhDecrypt(hex, host) {
+    const decipher = crypto.createDecipheriv(
+        'aes-128-cbc',
+        Buffer.from(vhKeyHex(), 'hex'),
+        Buffer.from(vhIvHex(host), 'hex')
+    );
+    return Buffer.concat([
+        decipher.update(Buffer.from(String(hex).trim(), 'hex')),
+        decipher.final(),
+    ]).toString('utf8');
+}
+
+function vhSlug(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        const segs = u.pathname.split('/').filter(Boolean);
+        if (!segs.length) return '';
+        let s = segs[segs.length - 1];
+        try { s = decodeURIComponent(s); } catch {}
+        return /^[A-Za-z0-9_-]{4,32}$/.test(s) ? s : '';
+    } catch {
+        return '';
+    }
 }
 
 function isHlsUrl(url) {
-    return /\.m3u8/i.test(url) || /master\.txt/i.test(url) || /\/hls\//i.test(url) || /playlist\.txt/i.test(url);
+    return /\.m3u8/i.test(url) || /\.txt(\?|$)/i.test(url) || /\/hls\//i.test(url) || /playlist/i.test(url);
 }
 
 function guessType(url) {
     return isHlsUrl(url) ? 'm3u8' : 'mp4';
+}
+
+async function extractVidHigh(rawUrl, forceFresh = false) {
+    const slug = vhSlug(rawUrl);
+    if (!slug) throw new Error('VidHigh: no se pudo obtener el slug del enlace.');
+
+    let inputHost = '';
+    try { inputHost = new URL(rawUrl).hostname.toLowerCase(); } catch {}
+    const hosts = [...new Set([inputHost, ...VIDHIGH_HOSTS].filter(Boolean))];
+
+    const cacheKey = 'vidhigh:' + slug;
+    const cached = extractionCache.get(cacheKey);
+    if (!forceFresh && cached && Date.now() - cached.timestamp < CACHE_TTL) {
+        console.log(`[VidHide/VidHigh] ⚡ Resultado obtenido de CACHE para slug: ${slug}`);
+        return cached.result;
+    }
+
+    console.log(`[VidHide/VidHigh] 🔍 Resolviendo slug ${slug}...`);
+
+    for (const h of hosts) {
+        const origin = `https://${h}`;
+        const pageUrl = `${origin}/${slug}`;
+        let tracking = '';
+        try {
+            const c = vhEncrypt(slug, h);
+            const trackUrl = `${origin}/api/stream/tracking?c=${c}&transport=body`;
+            const res = await fetchWithRetry(trackUrl, {
+                referer: pageUrl,
+                origin,
+                headers: {
+                    Accept: 'application/json, text/plain, */*',
+                    Referer: pageUrl,
+                    Origin: origin,
+                },
+                timeout: 8000,
+                httpsAgent,
+                httpAgent,
+            }, 1);
+            tracking = res.headers?.['x-tracking']
+                || res.headers?.['X-Tracking']
+                || (res.data && typeof res.data === 'object' ? (res.data.tracking || '') : '');
+        } catch {
+            continue;
+        }
+        if (!tracking) continue;
+
+        let stream = null;
+        try {
+            const plain = vhDecrypt(tracking, h);
+            const json = JSON.parse(plain);
+            stream = json && (json.stream || json);
+        } catch {
+            continue;
+        }
+        if (!stream || typeof stream !== 'object') continue;
+
+        const candidates = [stream.hls, stream.tiktok, stream.tiktok_alt, stream.direct]
+            .filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u))
+            .filter((u, i, arr) => arr.indexOf(u) === i);
+        if (!candidates.length) continue;
+
+        const referer = `${origin}/`;
+        for (const videoUrl of candidates) {
+            try {
+                const verify = await fetchWithRetry(videoUrl, {
+                    referer,
+                    timeout: 6000,
+                    httpsAgent,
+                    httpAgent,
+                }, 1);
+                const body = String(verify.data || '');
+                if (!body.includes('#EXTM3U')) continue;
+                const type = /\.m3u8|\/hls\/|mpegurl|master|playlist/i.test(videoUrl) ? 'm3u8' : guessType(videoUrl);
+                const result = {
+                    videoUrl,
+                    type,
+                    referer,
+                    masterBody: body.includes('#EXT-X-STREAM-INF') || body.includes('#EXT-X-MEDIA') ? body : undefined,
+                };
+                extractionCache.set(cacheKey, { timestamp: Date.now(), result });
+                console.log(`[VidHide/VidHigh] ✅ Stream validado en ${h}`);
+                return result;
+            } catch {
+                // probar el siguiente CDN de la misma respuesta
+            }
+        }
+    }
+
+    const err = new Error(`Los servidores de video de VidHigh para este enlace no responden en este momento (${slug}).`);
+    err.cdnDown = true;
+    throw err;
+}
+
+function normalizeUrl(rawUrl) {
+    const u = new URL(rawUrl);
+
+    // Buscar el ID del video en rutas comunes: /v/ID, /e/ID, /embed/ID
+    const match = u.pathname.match(/\/(?:v|e|embed)\/([a-zA-Z0-9_-]+)/);
+    if (match) {
+        let id = match[1];
+        // Compatibilidad con enlaces antiguos que traían un carácter extra al final.
+        // Los IDs nuevos (slugs de VidHigh) pueden incluir guiones y no se recortan.
+        if (!id.includes('-') && id.length > 12) id = id.substring(0, 12);
+        return `${u.origin}/v/${id}${u.search}`;
+    }
+
+    // Fallback: Si no hay ruta conocida, asumimos que el último segmento es el ID
+    const segments = u.pathname.split('/').filter(Boolean);
+    if (segments.length) {
+        let id = segments.pop();
+        if (!id.includes('-') && id.length > 12) id = id.substring(0, 12);
+        return `${u.origin}/v/${id}${u.search}`;
+    }
+
+    return rawUrl;
 }
 
 function tryDecodeEval(js) {
@@ -83,9 +241,9 @@ function unpackCandidates(js, baseOrigin) {
             const a = parseInt(pMatch[2]);
             let c = parseInt(pMatch[3]);
             const k = pMatch[4].split('|');
-            
+
             const eFunc = (n) => (n < a ? '' : eFunc(parseInt(n / a))) + ((n = n % a) > 35 ? String.fromCharCode(n + 29) : n.toString(36));
-            
+
             while (c--) {
                 if (k[c]) p = p.replace(new RegExp('\\b' + eFunc(c) + '\\b', 'g'), k[c]);
             }
@@ -113,7 +271,11 @@ function extractScripts(html) {
 }
 
 async function extract(url, forceFresh = false) {
-    const embedUrl = normalizeUrl(url);
+    const raw = String(url || '').trim();
+    if (!raw) throw new Error('URL de VidHide vacía.');
+    if (isVidHighUrl(raw)) return extractVidHigh(raw, forceFresh);
+
+    const embedUrl = normalizeUrl(raw);
     const u        = new URL(embedUrl);
     const origin   = u.origin;
     const host     = u.hostname;
@@ -134,7 +296,7 @@ async function extract(url, forceFresh = false) {
         'minochinos.com',
         'callistanise.com'
     ];
-    
+
     let hostsToTry = [host, ...CLEAN_MIRRORS];
     let uniqueHosts = [...new Set(hostsToTry)];
 
@@ -142,7 +304,7 @@ async function extract(url, forceFresh = false) {
 
     const fetchPromises = uniqueHosts.map(async (testHost) => {
         const testUrl = `https://${testHost}/v/${id}${search}`;
-        
+
         let response = await fetchWithRetry(testUrl, {
             referer : 'https://google.com/',
             origin: `https://${testHost}`,
@@ -167,6 +329,15 @@ async function extract(url, forceFresh = false) {
             testHtml = response.data;
         }
 
+        // Si el espejo redirige al reproductor nuevo VidHigh, resolverlo directamente.
+        const finalUrl = response.request?.res?.responseUrl || testUrl;
+        if (isVidHighUrl(finalUrl)) {
+            try {
+                const vh = await extractVidHigh(finalUrl, true);
+                return { directResult: vh };
+            } catch { /* seguir con HTML clásico */ }
+        }
+
         // Verificamos si es un HTML válido
         if ((testHtml.includes('setup({') || testHtml.includes('eval(function') || testHtml.includes('sources:[')) && !testHtml.includes('Just a moment...')) {
             return {
@@ -185,6 +356,10 @@ async function extract(url, forceFresh = false) {
 
     try {
         const fastestResult = await Promise.any(fetchPromises);
+        if (fastestResult.directResult) {
+            extractionCache.set(cacheKey, { timestamp: Date.now(), result: fastestResult.directResult });
+            return fastestResult.directResult;
+        }
         html = fastestResult.html;
         finalOrigin = fastestResult.finalOrigin;
         finalEmbedUrl = fastestResult.finalEmbedUrl;
@@ -318,7 +493,7 @@ function addTokens(videoUrl, search) {
 function _clearCache(id) {
     if (id) {
         for (const key of extractionCache.keys()) {
-            if (key.startsWith(id)) extractionCache.delete(key);
+            if (key.includes(id)) extractionCache.delete(key);
         }
     } else {
         extractionCache.clear();

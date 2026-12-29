@@ -68,7 +68,7 @@ function solvePowCustom(nonce, difficulty) {
 
 function normalizeUrl(url) {
   const u = new URL(url);
-  const match = u.pathname.match(/\/e\/([a-zA-Z0-9]+)/);
+  const match = u.pathname.match(/\/e\/([a-zA-Z0-9_-]+)/);
   if (!match) throw new Error('ID de Filemoon no encontrado en la URL.');
   return {
     embedUrl: `${u.origin}/e/${match[1]}`,
@@ -288,16 +288,29 @@ async function extractViaHtml(embedUrl, origin) {
   return null;
 }
 
+const FILEMOON_MIRRORS = ['https://bysevepoin.com', 'https://bysezoxexe.com'];
+
 async function extract(url) {
   const { embedUrl, id, origin } = normalizeUrl(url);
+  const origins = [...new Set([origin, ...FILEMOON_MIRRORS])];
+  let lastErr = null;
+  for (const testOrigin of origins) {
+    // El ID de Filemoon se comparte entre espejos: si el dominio original
+    // bloquea el acceso (p. ej. byse.sx "access blocked on this domain"),
+    // el mismo video sigue disponible en bysevepoin.com / bysezoxexe.com.
+    try {
+      const apiResult = await extractViaApi(id, testOrigin);
+      if (apiResult) return { ...apiResult, referer: testOrigin };
 
-  const apiResult = await extractViaApi(id, origin);
-  if (apiResult) return { ...apiResult, referer: origin };
+      const testEmbed = `${testOrigin}/e/${id}`;
+      const htmlResult = await extractViaHtml(testEmbed, testOrigin);
+      if (htmlResult) return { ...htmlResult, referer: testOrigin };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
 
-  const htmlResult = await extractViaHtml(embedUrl, origin);
-  if (htmlResult) return { ...htmlResult, referer: origin };
-
-  throw new Error('No se pudo extraer el enlace de Filemoon (ambas estrategias fallaron).');
+  throw new Error(`No se pudo extraer el enlace de Filemoon (${lastErr?.message || 'ambas estrategias fallaron'}).`);
 }
 
 module.exports = { extract };

@@ -14,6 +14,7 @@ const streamwish            = require('../services/streamwish');
 const filemoon              = require('../services/filemoon');
 const voe                   = require('../services/voe');
 const vidhide               = require('../services/vidhide');
+const vidara                = require('../services/vidara');
 const goodstream            = require('../services/goodstream');
 const nupload               = require('../services/nupload');
 
@@ -22,6 +23,7 @@ const HTTP_SERVICE_MAP = {
   streamwish,
   hgcloud    : streamwish,
   vidhide,
+  vidara,
   filemoon,
   voe,
   goodstream,

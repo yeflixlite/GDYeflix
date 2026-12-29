@@ -63,6 +63,11 @@ const PROVIDERS = {
     /minochinos\.com/i,
     /callistanise\.com/i,
     /morencius\.com/i,
+    /vidhigh-(?:player|embed|stream)\./i,
+  ],
+  vidara: [
+    /vidara\.(to|cc)/i,
+    /vidaraa\./i,
   ],
   filemoon: [
     /filemoon\.(sx|com|to)/i,
@@ -72,6 +77,8 @@ const PROVIDERS = {
     /bysesukior\.com/i,
     /bysekoze\.com/i,
     /bysedikamoum\.com/i,
+    /bysevepoin\.com/i,
+    /bysezoxexe\.com/i,
     /byse\.(sx|com|to)/i,
     /398fitus\.com/i,
   ],
@@ -154,9 +161,10 @@ function extractVideoId(url, provider) {
       }
       case 'streamwish':
       case 'vidhide':
+      case 'vidara':
       case 'filemoon':
       case 'earvids': {
-        const match = u.pathname.match(/\/(?:e|v|embed)\/([a-zA-Z0-9]+)/);
+        const match = u.pathname.match(/\/(?:e|v|embed)\/([a-zA-Z0-9_-]+)/);
         return match ? match[1] : u.pathname.split('/').filter(Boolean).pop();
       }
       case 'nupload': {
