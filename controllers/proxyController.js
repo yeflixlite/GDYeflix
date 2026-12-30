@@ -199,13 +199,18 @@ function rewriteM3u8(content, originalUrl, ctx) {
     }
   );
 
-  // 2. Atributos URI (Audio, Key, etc.)
+  // 2. Atributos URI (Audio, I-Frame, Map init fMP4, Key AES)
+  // IMPORTANTE: #EXT-X-MAP (init.mp4) y #EXT-X-KEY son archivos BINARIOS,
+  // nunca playlists; si se les pasa { f: 1 } (forceM3u8), el proxy los
+  // rechaza por no contener #EXTM3U y devuelve 0 bytes.
   rewritten = rewritten.replace(
-    /URI=["']([^"']+)["']/g,
-    (match, captured) => {
+    /^(#[^\r\n]*?)URI=["']([^"']+)["']/gm,
+    (match, prefix, captured) => {
       let abs = resolveUrl(captured, originalUrl);
       abs = normalizeStreamwishCdn(abs);
-      return `URI="${linkTo(abs, { f: 1 })}"`;
+      const isBinaryUri = /^#EXT-X-(?:MAP|KEY)\b/i.test(prefix);
+      const path = isBinaryUri ? linkTo(abs) : linkTo(abs, { f: 1 });
+      return `${prefix}URI="${path}"`;
     }
   );
 
