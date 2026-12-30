@@ -12,6 +12,7 @@ const axios                = require('axios');
 const crypto               = require('crypto');
 const { fetchWithRetry }   = require('../utils/axiosClient');
 const { getBrowserHeaders } = require('../utils/browserHeaders');
+const captcha              = require('./filemoonCaptcha');
 
 // Captured browser client fingerprint (required to pass automated-access check; wd=false evita video decoy de 60s)
 const CLIENT_FINGERPRINT = {"user_agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36","architecture":"x86","bitness":"64","platform":"Windows","platform_version":"15.0.0","model":"","ua_full_version":"124.0.6367.207","brand_full_versions":[],"pixel_ratio":1,"screen_width":1920,"screen_height":1080,"color_depth":24,"languages":["es-419","es","es-ES","en","en-GB","en-US"],"timezone":"America/Guatemala","hardware_concurrency":8,"device_memory":8,"touch_points":0,"webgl_vendor":"Google Inc. (Intel)","webgl_renderer":"ANGLE (Intel, Intel(R) UHD Graphics (0x000046B3) Direct3D11 vs_5_0 ps_5_0, D3D11)","canvas_hash":"t2Dy42RtmGQ2TAYnlYwVZz95_TXGDVkrWYw52LpTNeY","audio_hash":"MJveI3vpd34iGuvYDlAu2IULlxJjuY7ADfx6jWxQzGE","webgl_params_hash":"BIoy8SYxo8-2WtAM5ui9D8sDkpzLPvGjVdblDUiGQ-c","fonts_hash":"lzj1zU5ludILXlVNHZmPLuS8xUBJ3BKnjO_osOEDH98","codecs_hash":"qJye5DfMLC0co_nw835Vyx_VcUOEnA01Coov9OtwHZs","media_devices":"ai1ao1vi1","pointer_type":"fine,hover","extra":{"vendor":"Google Inc.","appVersion":"5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"},"environment":{"wd":"false","gl":0,"pt":0,"pf":"Win32","ow":1920,"oh":1040,"av":true,"sc":true,"wk":{"ua":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36","pf":"Win32"}}};
@@ -144,6 +145,78 @@ function commonHeaders(iframe, extra = {}) {
   };
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// La API de Byse devuelve 403/5xx transitorios (rate-limit del challenge).
+async function postWithRetry(fn, attempts = 3, baseDelay = 500) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const status = err.response && err.response.status;
+      const retriable = !status || status === 403 || status === 429 || status >= 500;
+      if (!retriable || i === attempts - 1) throw err;
+      await sleep(baseDelay * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Captcha de imágenes de Byse: muestra 6 fichas y pide elegir la que tiene
+ * cierta forma (círculo, cuadrado, rombo, triángulo, estrella, corazón,
+ * hexágono o cruz). Suele pedir 2 aciertos consecutivos; cada verify puede
+ * devolver un reto nuevo. Devuelve el token de captcha o null.
+ */
+async function solveImageCaptcha(iframeOrigin, iframeUrl, embedParent, id, fingerprint, firstImage) {
+  let image = firstImage;
+
+  for (let round = 0; round < 8; round++) {
+    const tiles = Math.min(12, Math.max(1, Number(image.tiles) || 0));
+    if (!image.image_base || !image.challenge_id || !image.target || !tiles) return null;
+
+    const base = /^https?:\/\//i.test(image.image_base) ? image.image_base : `${iframeOrigin}${image.image_base}`;
+    const features = [];
+    for (let i = 0; i < tiles; i++) {
+      try {
+        const tileRes = await axios.get(`${base}/${i}`, {
+          headers: commonHeaders(iframeUrl, {
+            'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+            'X-Embed-Parent': embedParent,
+          }),
+          responseType: 'arraybuffer',
+          timeout: 10000,
+        });
+        features.push(captcha.analyze(Buffer.from(tileRes.data)));
+      } catch (err) {
+        features.push(null);
+      }
+    }
+
+    const pick = captcha.pickTarget(features, image.target);
+    if (pick.index < 0) {
+      console.warn('[Filemoon] Captcha: no se pudo analizar ninguna ficha');
+      return null;
+    }
+
+    const verifyUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha/image/${encodeURIComponent(image.challenge_id)}/verify`;
+    const verifyRes = await axios.post(verifyUrl, { selection: pick.index, fingerprint }, {
+      headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent }),
+      timeout: 10000,
+      validateStatus: () => true,
+    });
+    const data = verifyRes.data || {};
+    console.log(`[Filemoon] Captcha imagen ronda ${round + 1}: objetivo=${image.target}, ficha=${pick.index}, estado=${data.status || verifyRes.status}`);
+
+    if (verifyRes.status === 200 && data.status === 'ok' && data.token) return data.token;
+    if (data.challenge) { image = data.challenge; continue; }
+    return null;
+  }
+  return null;
+}
+
 async function extractViaApi(id, origin) {
   console.log(`[Filemoon] Resolviendo reto de firmas ECDSA para API Playback: ${id}`);
 
@@ -166,23 +239,27 @@ async function extractViaApi(id, origin) {
 
     const embedParent = `${origin}/e/${id}`;
 
-    // 2. Notificar cargado de settings
+    // 2. Notificar cargado de settings (no es imprescindible para el resto del flujo)
     const settingsUrl = `${iframeOrigin}/api/videos/${id}/embed/settings`;
-    await axios.get(settingsUrl, {
-      headers: commonHeaders(iframeUrl, { 'X-Requested-With': 'XMLHttpRequest', 'X-Embed-Parent': `${origin}/e/${id}` }),
-      timeout: 10000
-    });
+    try {
+      await axios.get(settingsUrl, {
+        headers: commonHeaders(iframeUrl, { 'X-Requested-With': 'XMLHttpRequest', 'X-Embed-Parent': embedParent }),
+        timeout: 10000
+      });
+    } catch (err) {
+      console.warn(`[Filemoon] settings falló (se continúa): ${err.message}`);
+    }
 
-    // 3. Challenge
+    // 3. Challenge (con reintentos: a veces responde 403 transitorio)
     const challengeUrl = `${iframeOrigin}/api/videos/access/challenge`;
-    const chalRes = await axios.post(challengeUrl, {}, {
+    const chalRes = await postWithRetry(() => axios.post(challengeUrl, {}, {
       headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json' }),
       timeout: 10000
-    });
+    }), 3, 500);
     const challenge = chalRes.data;
     if (!challenge || !challenge.nonce) return null;
 
-    // 4. Attest
+    // 4. Attest (purpose "watch" obligatorio; sin él devuelve 400 challenge not found)
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
     const jwk = publicKey.export({ format: 'jwk' });
     const rawSignature = crypto.sign('SHA256', Buffer.from(challenge.nonce), {
@@ -195,6 +272,7 @@ async function extractViaApi(id, origin) {
     clientObj.user_agent = UA;
 
     const attestPayload = {
+      purpose: 'watch',
       viewer_id: '',
       device_id: '',
       challenge_id: challenge.challenge_id,
@@ -207,10 +285,10 @@ async function extractViaApi(id, origin) {
     };
 
     const attestUrl = `${iframeOrigin}/api/videos/access/attest`;
-    const attRes = await axios.post(attestUrl, attestPayload, {
+    const attRes = await postWithRetry(() => axios.post(attestUrl, attestPayload, {
       headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json' }),
-      timeout: 10000
-    });
+      timeout: 15000
+    }), 2, 600);
     if (!attRes.data || !attRes.data.token) return null;
 
     const fingerprint = {
@@ -220,30 +298,61 @@ async function extractViaApi(id, origin) {
       confidence: attRes.data.confidence
     };
 
-    // 5. Captcha PoW
-    const powStartUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha`;
-    const powStartRes = await axios.post(powStartUrl, { fingerprint }, {
+    // 5. Inicio del captcha (PoW +, si aplica, reto de imágenes)
+    const captchaStartUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha`;
+    const captchaStartRes = await axios.post(captchaStartUrl, { fingerprint }, {
       headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent }),
       timeout: 10000
     });
-    const { pow_nonce, pow_difficulty, pow_token } = powStartRes.data;
+    const pow = captchaStartRes.data || {};
+    if (!pow.pow_nonce || !pow.pow_token) return null;
 
-    const solution = solvePowCustom(pow_nonce, pow_difficulty);
+    const hasPicture = pow.picture === true;
+    const difficulty = hasPicture ? (pow.picture_difficulty || pow.pow_difficulty) : pow.pow_difficulty;
+    const solution = solvePowCustom(pow.pow_nonce, difficulty);
 
-    // 6. Verify captcha
-    const powVerifyUrl = `${iframeOrigin}/api/videos/${id}/embed/captcha/verify`;
-    const powVerifyRes = await axios.post(powVerifyUrl, { pow_token, solution, fingerprint }, {
-      headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent }),
-      timeout: 10000
-    });
-    const captchaToken = powVerifyRes.data.token;
-    if (!captchaToken) return null;
+    let captchaToken = null;
+    if (hasPicture) {
+      // 6a. Canjear el PoW por el reto de imágenes
+      const imageRes = await axios.post(`${iframeOrigin}/api/videos/${id}/embed/captcha/image`, {
+        pow_token: pow.pow_token,
+        solution,
+        fingerprint
+      }, {
+        headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent }),
+        timeout: 10000,
+        validateStatus: () => true,
+      });
+      if (imageRes.status !== 200 || !imageRes.data || !imageRes.data.challenge_id) {
+        console.warn(`[Filemoon] captcha/image ${imageRes.status} ${JSON.stringify(imageRes.data).slice(0, 160)}`);
+        return null;
+      }
 
-    // 7. Playback
-    const playbackUrl = `${iframeOrigin}/api/videos/${id}/embed/playback`;
+      // 6b. Resolver los retos de imágenes (normalmente 2 aciertos seguidos)
+      captchaToken = await solveImageCaptcha(iframeOrigin, iframeUrl, embedParent, id, fingerprint, imageRes.data);
+    } else {
+      // 6c. Algunos videos no piden imágenes: solo verificar el PoW
+      const powVerifyRes = await axios.post(`${iframeOrigin}/api/videos/${id}/embed/captcha/verify`, {
+        pow_token: pow.pow_token,
+        solution,
+        fingerprint
+      }, {
+        headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent }),
+        timeout: 10000
+      });
+      captchaToken = powVerifyRes.data && powVerifyRes.data.token;
+    }
+
+    if (!captchaToken) {
+      console.warn('[Filemoon] No se obtuvo token de captcha');
+      return null;
+    }
+
+    // 7. Playback (pass=native + token de captcha en cabecera)
+    const playbackUrl = `${iframeOrigin}/api/videos/${id}/embed/playback?pass=native`;
     const pbRes = await axios.post(playbackUrl, { fingerprint }, {
       headers: commonHeaders(iframeUrl, { 'Content-Type': 'application/json', 'X-Embed-Parent': embedParent, 'X-Captcha-Token': captchaToken }),
-      timeout: 10000
+      timeout: 15000
     });
     if (pbRes.data && pbRes.data.playback) {
       const decrypted = decryptPlayback(pbRes.data.playback);
@@ -288,7 +397,7 @@ async function extractViaHtml(embedUrl, origin) {
   return null;
 }
 
-const FILEMOON_MIRRORS = ['https://bysevepoin.com', 'https://bysezoxexe.com'];
+const FILEMOON_MIRRORS = ['https://bysevepoin.com', 'https://bysezoxexe.com', 'https://bysedikamoum.com'];
 
 async function extract(url) {
   const { embedUrl, id, origin } = normalizeUrl(url);

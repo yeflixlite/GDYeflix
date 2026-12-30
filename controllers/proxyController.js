@@ -28,9 +28,11 @@ const DIRECT_DOMAINS = [
     // el CDN ya no envía Access-Control-Allow-Origin desde el navegador y los
     // tokens quedan ligados a la IP del servidor (403/CORS en directo). El
     // tráfico VOE DEBE pasar por el proxy (hot-swap incluido).
-    // Filemoon CDN: *.r66nv9ed.com / *.owphbf24.com / *.rrfzaqyu.com / *.w9tqjf3p.com
-    // responden ACAO: * en master/variante/segmentos sin cifrado EXT-X-KEY → se puede saltar el proxy.
-    'r66nv9ed.com', 'owphbf24.com', 'rrfzaqyu.com', 'w9tqjf3p.com', 'stonebridgecdn.com', 'edt3qntp.com',
+    // Filemoon/Byse CDN RETIRADOS (30/12/2026): r66nv9ed.com, owphbf24.com,
+    // rrfzaqyu.com, w9tqjf3p.com, stonebridgecdn.com, edt3qntp.com y
+    // edge.vjvfkrvw.com firman cada segmento con tokens que rotan por
+    // extracción/POP; algunos nodos responden 404 sin ACAO y el HLS nativo de
+    // móvil se cuelga. Deben pasar SIEMPRE por el proxy (con hot-swap).
     // VidHide MIRRORS: cuando el m3u8 usa /stream/ del mirror, los segmentos
     // los sirve el mismo mirror con CORS abierto (no el CDN acek/dramiyos)
     'morencius.com', 'minochinos.com', 'callistanise.com', 'vsharea.com', 'vidhidepro.com', 'vidhide.com',
@@ -38,7 +40,7 @@ const DIRECT_DOMAINS = [
     'tiktokcdn.com',
     // Otros CDNs sin restricciones conocidas
     'doodstream.com', 'dood.re',
-    'filemoon.sx', 'googleusercontent.com', 'cloudfront.net',
+    'googleusercontent.com', 'cloudfront.net',
 ];
 
 // Agentes con Keep-Alive para rendimiento
@@ -372,6 +374,111 @@ async function findFreshVidaraSegment(masterUrl, oldSegUrl, referer, timeout) {
   return '';
 }
 
+// ── HOT-SWAP DE FILEMOON / BYSE (403/404 en edge.*) ────────────
+// Cada extracción firma master/variante/segmentos con tokens nuevos que
+// rotan por extracción y por POP. Si un nodo responde 404/403 (sin ACAO),
+// re-extraemos el embed y buscamos el MISMO archivo (seg-N-v1-a1.ts,
+// index-v1-a1.m3u8...) en la playlist fresca.
+function listVariantUrls(body, baseUrl) {
+  const lines = String(body || '').split(/\r?\n/).map(l => l.trim());
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+    const next = lines.slice(i + 1).find(l => l && !l.startsWith('#'));
+    if (!next) continue;
+    try {
+      const abs = resolveUrl(next, baseUrl);
+      if (!out.includes(abs)) out.push(abs);
+    } catch {}
+  }
+  return out;
+}
+
+function firstVariantUrl(body, baseUrl) {
+  return listVariantUrls(body, baseUrl)[0] || '';
+}
+
+function findPlaylistLineByBasename(body, baseUrl, basename) {
+  if (!basename) return '';
+  for (const line of String(body || '').split(/\r?\n/).map(l => l.trim())) {
+    if (!line || line.startsWith('#')) continue;
+    try {
+      const abs = resolveUrl(line, baseUrl);
+      if (new URL(abs).pathname.split('/').pop() === basename) return abs;
+    } catch {}
+  }
+  return '';
+}
+
+async function readFreshPlaylist(url, referer, timeout) {
+  try {
+    const r = await fetchPlaylistText(url, referer, timeout);
+    return (r.status >= 200 && r.status < 300 && r.body.includes('#EXTM3U')) ? r.body : '';
+  } catch {
+    return '';
+  }
+}
+
+async function resolveFreshFilemoonUrl(freshMasterUrl, oldUrl, referer, timeout) {
+  const old = new URL(oldUrl);
+  const oldBase = old.pathname.split('/').pop() || '';
+  // Master pedido: usamos la URL fresca tal cual.
+  if (/^master\.m3u8$/i.test(oldBase)) return freshMasterUrl;
+
+  const masterBody = await readFreshPlaylist(freshMasterUrl, referer, timeout);
+  if (!masterBody) throw new Error('Filemoon master fresco ilegible');
+
+  // Playlist de variante (index-v1-a1.m3u8 / iframes-v1-a1.m3u8)
+  if (/\.m3u8$/i.test(old.pathname)) {
+    return findPlaylistLineByBasename(masterBody, freshMasterUrl, oldBase)
+        || firstVariantUrl(masterBody, freshMasterUrl)
+        || freshMasterUrl;
+  }
+
+  // Segmento: master -> variantes -> segmento con el mismo nombre.
+  // Algunos videos tienen varias calidades (index-v1-a1, index-v2-a1...); no
+  // sabemos de cuál salió el segmento, así que probamos todas las variantes.
+  const variants = listVariantUrls(masterBody, freshMasterUrl);
+  for (const variantUrl of variants.slice(0, 8)) {
+    const variantBody = await readFreshPlaylist(variantUrl, referer, timeout);
+    if (!variantBody) continue;
+    const found = findPlaylistLineByBasename(variantBody, variantUrl, oldBase);
+    if (found) return found;
+  }
+  if (!variants.length) throw new Error('Filemoon sin variante en master fresco');
+
+  // Fallback: mismo path que el segmento viejo, con host y tokens frescos.
+  try {
+    const nm = new URL(freshMasterUrl);
+    const transplanted = new URL(oldUrl);
+    transplanted.protocol = nm.protocol;
+    transplanted.host = nm.host;
+    transplanted.search = nm.search;
+    return transplanted.toString();
+  } catch {
+    return '';
+  }
+}
+
+async function filemoonHotSwap(fmEmbedUrl, curUrl, curReferer, req, timeout) {
+  const fmService = require('../services/filemoon');
+  const fmResult = await fmService.extract(fmEmbedUrl);
+  if (!fmResult || !fmResult.videoUrl) throw new Error('Filemoon re-extracción sin videoUrl');
+
+  const freshReferer = fmResult.referer || curReferer || '';
+  const newUrl = await resolveFreshFilemoonUrl(fmResult.videoUrl, curUrl, freshReferer, timeout);
+  if (!newUrl) throw new Error('No se pudo mapear la URL fresca de Filemoon');
+
+  let newOrigin = '';
+  try { newOrigin = new URL(newUrl).origin; } catch {}
+  const newHeaders = getMediaHeaders(freshReferer, newOrigin);
+  if (req.headers.range) newHeaders['Range'] = req.headers.range;
+
+  console.log(`[Proxy] 🔄 Filemoon hot-swap (${/\.m3u8(\?|$)/i.test(newUrl) ? 'manifest' : 'segmento'}).`);
+  const upstream = await fetchUpstream(newUrl, newHeaders, timeout, req, 2, 500);
+  return { upstream, decodedUrl: newUrl, decodedReferer: freshReferer };
+}
+
 async function vidaraHotSwap(vEmbedUrl, curUrl, curReferer, req, timeout) {
   const vdService = require('../services/vidara');
   const result = await vdService.extract(vEmbedUrl, true);
@@ -617,6 +724,14 @@ let targetOrigin = '';
       if (req.headers['x-real-ip'])       headers['X-Real-IP']       = req.headers['x-real-ip'];
     }
 
+    // Filemoon/Byse: CDN edge.* (vjvfkrvw, w9tqjf3p, rrfzaqyu...) con tokens
+    // rotatorios por POP. Si responde 403/404 o HTML de error, hot-swap.
+    const isFilemoon =
+      provider === 'filemoon' ||
+      /filemoon|byse|r66nv9ed|owphbf24|rrfzaqyu|w9tqjf3p|vjvfkrvw|stonebridgecdn|edt3qntp/i.test(
+        decodedUrl + '|' + decodedReferer + '|' + (embed_url || '')
+      );
+
     // VidHide CDN: acek-cdn.com es el CDN real de VidHide/morencius/minochinos.
     // Los tokens de acek-cdn.com se generan con la IP del servidor de extracción.
     // Si la IP del proxy (Vercel) rota entre extracción y reproducción, el CDN
@@ -636,8 +751,8 @@ let targetOrigin = '';
     const isSegment = decodedUrl.includes('.ts') || 
                       decodedUrl.includes('.m4s') ||
                       decodedUrl.includes('.mp4');
-    // StreamWish y VidHide: manifest 20s/12s, segmentos 30s (conexiones lentas y CDNs con throttling necesitan margen)
-    const timeout = isM3u8Request ? (isStreamwish ? 20_000 : 12_000) : ((isStreamwish || isVidhide) ? 30_000 : 20_000);
+    // StreamWish/VidHide/Filemoon: manifest 20s/12s, segmentos 30s (conexiones lentas y CDNs con throttling necesitan margen)
+    const timeout = isM3u8Request ? ((isStreamwish || isFilemoon) ? 20_000 : 12_000) : ((isStreamwish || isVidhide || isFilemoon) ? 30_000 : 20_000);
 
     let upstream;
     try {
@@ -708,6 +823,20 @@ let targetOrigin = '';
           console.error(`[Proxy] ❌ Falló el Hot-Swap de Vidara:`, retryErr.message);
           throw retryErr;
         }
+      } else if (isFilemoon && embed_url) {
+        const fmErr = (upstreamErr.response && upstreamErr.response.status) || upstreamErr.code || upstreamErr.message;
+        console.log(`[Proxy] ⚠️ Fallo de Filemoon (${fmErr}). Hot-Swap...`);
+        try {
+          const fmEmbedUrl = decodeURIComponent(embed_url);
+          const hs = await filemoonHotSwap(fmEmbedUrl, decodedUrl, decodedReferer, req, timeout);
+          decodedUrl       = hs.decodedUrl;
+          decodedReferer   = hs.decodedReferer;
+          effectiveReferer = hs.decodedReferer;
+          upstream         = hs.upstream;
+        } catch (retryErr) {
+          console.error(`[Proxy] ❌ Falló el Hot-Swap de Filemoon:`, retryErr.message);
+          throw retryErr;
+        }
       } else {
         throw upstreamErr;
       }
@@ -768,6 +897,18 @@ let targetOrigin = '';
                 upstream         = hs.upstream;
             } catch (retryErr) {
                 console.error(`[Proxy] ❌ Falló el Hot-Swap de Vidara por 403:`, retryErr.message);
+            }
+        } else if (isFilemoon && embed_url) {
+            const fmAction = isM3u8Request ? 'manifest' : 'segmento';
+            console.log(`[Proxy] ⚠️ Error 403 en ${fmAction} Filemoon. Hot-Swap...`);
+            try {
+                const hs = await filemoonHotSwap(decodeURIComponent(embed_url), decodedUrl, decodedReferer, req, timeout);
+                decodedUrl       = hs.decodedUrl;
+                decodedReferer   = hs.decodedReferer;
+                effectiveReferer = hs.decodedReferer;
+                upstream         = hs.upstream;
+            } catch (retryErr) {
+                console.error(`[Proxy] ❌ Falló el Hot-Swap de Filemoon por 403:`, retryErr.message);
             }
         } else if (isVimeus && embed_url) {
             console.log(`[Proxy] ⚠️ Error 403 en Vimeus. Hot-Swap...`);
@@ -884,6 +1025,16 @@ let targetOrigin = '';
             continue;
           } catch (retryErr) {
             console.error(`[Proxy] ❌ Falló Hot-Swap por manifest inválido:`, retryErr.message);
+          }
+        } else if (isFilemoon && swEmbedUrl && attempt === 0) {
+          console.log(`[Proxy] ⚠️ Manifest Filemoon inválido. Hot-Swap...`);
+          try {
+            const hs = await filemoonHotSwap(swEmbedUrl, decodedUrl, decodedReferer, req, timeout);
+            decodedUrl = hs.decodedUrl; decodedReferer = hs.decodedReferer;
+            effectiveReferer = hs.decodedReferer; upstream = hs.upstream;
+            continue;
+          } catch (retryErr) {
+            console.error(`[Proxy] ❌ Falló Hot-Swap de Filemoon por manifest inválido:`, retryErr.message);
           }
         }
         return res.end(); // Retorna vacío en lugar de enviar basura

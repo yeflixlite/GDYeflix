@@ -111,13 +111,14 @@ async function playHandler(req, res, next) {
     // cookie, embed) viajan CIFRADOS dentro del token, nunca como query string.
     const isHlsTxt        = /\.txt(\?|$)/i.test(result.videoUrl);
     const sid             = newSessionId();
-    // streamwish/hgcloud/vidhide: el proxy necesita saber el embed original
-    // para poder re-extraer en caliente (hot-swap) si el CDN da 403 a mitad del video.
+    // streamwish/hgcloud/vidhide/filemoon: el proxy necesita saber el embed
+    // original para poder re-extraer en caliente (hot-swap) si el CDN da
+    // 403/404 a mitad del video (los edge.* de Filemoon rotan tokens por POP).
     const tokenFields = {
       u : result.videoUrl,
       r : result.referer || '',
       c : result.cookie  || '',
-      b : (provider === 'streamwish' || provider === 'hgcloud' || provider === 'vidhide' || provider === 'vidara' || provider === 'vimeus') ? decodedUrl : '',
+      b : (provider === 'streamwish' || provider === 'hgcloud' || provider === 'vidhide' || provider === 'vidara' || provider === 'vimeus' || provider === 'filemoon') ? decodedUrl : '',
       p : provider,
       f : isHlsTxt ? 1 : 0,
       s : sid,
@@ -156,11 +157,13 @@ async function playHandler(req, res, next) {
     // caducada da 403 sin ACAO → el browser lo interpreta como CORS fail y muestra
     // el error en consola. TODO el tráfico VidHide pasa por /proxy (hot-swap incluido).
     //
-    // Filemoon: m3u8 de *.r66nv9ed.com (ACAO: * en master/variante/segmento,
-    // sin cifrado EXT-X-KEY, sin IP-binding) → directo OK.
-    const directPlay =
-      provider === 'filemoon' &&
-      result.type === 'm3u8';
+    // Filemoon/Byse EXCLUIDO (30/12/2026): los CDN edge.* (vjvfkrvw.com,
+    // w9tqjf3p.com, rrfzaqyu.com...) firman cada playlist/segmento con tokens
+    // que rotan por extracción y por POP. En directo el navegador recibe 404
+    // intermitentes (sin Access-Control-Allow-Origin → error CORS en consola)
+    // y el HLS nativo de móvil se queda colgado sin disparar el fallback.
+    // Todo el tráfico Filemoon pasa por /p, con hot-swap si un segmento falla.
+    const directPlay = false;
 
     // ── FIN DE LÓGICA INLINE BYPASS (REMOVIDO POR CORS/RELATIVE_PATH ISSUES) ──
 
